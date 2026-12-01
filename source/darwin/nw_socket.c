@@ -1259,7 +1259,8 @@ static void s_process_incoming_data_task(struct aws_task *task, void *arg, enum 
                 (void *)nw_socket->os_handle.nw_connection);
         }
 
-        if (nw_socket->on_readable) {
+        /* A NULL base socket means the socket has been cleaned up, in which case there is nothing worth reading. */
+        if (socket && nw_socket->on_readable) {
             nw_socket->on_readable(socket, crt_error, nw_socket->on_readable_user_data);
         }
         s_unlock_base_socket(nw_socket);

@@ -2863,24 +2863,6 @@ AWS_TEST_CASE(parse_ipv6_invalid_addresses, s_test_parse_ipv6_invalid_addresses)
 #ifdef AWS_USE_APPLE_NETWORK_FRAMEWORK
 /*
  * aws_socket_subscribe_to_readable_events() must install nothing when it fails.
- *
- * nw_socket caches the readable callback and its user_data, and it used to store both
- * *before* calling s_schedule_next_read(), which fails with AWS_IO_SOCKET_NOT_CONNECTED when
- * the socket is not readable. The stored user_data was left behind, so a caller that frees it
- * on failure left the socket holding a dangling pointer -- and aws_socket_handler_new() does
- * exactly that, since the socket handler shares one allocation with the aws_channel_handler
- * it frees. A readable notification already queued on the event loop would then call into
- * freed memory. See awslabs/aws-crt-swift#421.
- *
- * The reported crash hits this with a socket in AWS_NW_SOCKET_STATE_ERROR, which clears
- * CONNECTED_READ. A freshly initialized socket fails the same CONNECTED_READ check in
- * s_schedule_next_read(), so it exercises the same path without needing a peer, an event
- * loop, or any asynchronous teardown. read_scheduled is false here, so the check is actually
- * reached rather than short-circuited by the "already read queued" early-out.
- *
- * Note this asserts the public aws_socket fields; nw_socket's own copies of the subscription
- * are not reachable from a test. The two pairs are cleared together, so these are a proxy --
- * if that rollback is ever split up, this test will not notice.
  */
 static void s_subscribe_failure_unused_readable(struct aws_socket *socket, int error_code, void *user_data) {
     (void)socket;
