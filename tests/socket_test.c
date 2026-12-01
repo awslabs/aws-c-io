@@ -2859,3 +2859,65 @@ static int s_test_parse_ipv6_invalid_addresses(struct aws_allocator *allocator, 
 }
 
 AWS_TEST_CASE(parse_ipv6_invalid_addresses, s_test_parse_ipv6_invalid_addresses)
+
+#ifdef AWS_USE_APPLE_NETWORK_FRAMEWORK
+/*
+ * aws_socket_subscribe_to_readable_events() must install nothing when it fails.
+ *
+ * nw_socket caches the readable callback and its user_data, and it used to store both
+ * *before* calling s_schedule_next_read(), which fails with AWS_IO_SOCKET_NOT_CONNECTED when
+ * the socket is not readable. The stored user_data was left behind, so a caller that frees it
+ * on failure left the socket holding a dangling pointer -- and aws_socket_handler_new() does
+ * exactly that, since the socket handler shares one allocation with the aws_channel_handler
+ * it frees. A readable notification already queued on the event loop would then call into
+ * freed memory. See awslabs/aws-crt-swift#421.
+ *
+ * The reported crash hits this with a socket in AWS_NW_SOCKET_STATE_ERROR, which clears
+ * CONNECTED_READ. A freshly initialized socket fails the same CONNECTED_READ check in
+ * s_schedule_next_read(), so it exercises the same path without needing a peer, an event
+ * loop, or any asynchronous teardown. read_scheduled is false here, so the check is actually
+ * reached rather than short-circuited by the "already read queued" early-out.
+ *
+ * Note this asserts the public aws_socket fields; nw_socket's own copies of the subscription
+ * are not reachable from a test. The two pairs are cleared together, so these are a proxy --
+ * if that rollback is ever split up, this test will not notice.
+ */
+static void s_subscribe_failure_unused_readable(struct aws_socket *socket, int error_code, void *user_data) {
+    (void)socket;
+    (void)error_code;
+    (void)user_data;
+    /* Must never be invoked: the subscription it belongs to is expected to fail. */
+    AWS_FATAL_ASSERT(false);
+}
+
+static int s_test_socket_failed_subscribe_installs_nothing(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_io_library_init(allocator);
+
+    struct aws_socket_options options = {
+        .connect_timeout_ms = 3000,
+        .type = AWS_SOCKET_STREAM,
+        .domain = AWS_SOCKET_LOCAL,
+    };
+
+    struct aws_socket socket;
+    ASSERT_SUCCESS(aws_socket_init(&socket, allocator, &options));
+
+    /* Never connected: state is INIT, so CONNECTED_READ is not set. */
+    int sentinel_user_data = 0;
+    ASSERT_ERROR(
+        AWS_IO_SOCKET_NOT_CONNECTED,
+        aws_socket_subscribe_to_readable_events(&socket, s_subscribe_failure_unused_readable, &sentinel_user_data));
+
+    /* The failed subscription must have left no trace of itself behind. */
+    ASSERT_NULL(socket.readable_fn);
+    ASSERT_NULL(socket.readable_user_data);
+
+    aws_socket_clean_up(&socket);
+    aws_io_library_clean_up();
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(socket_failed_subscribe_installs_nothing, s_test_socket_failed_subscribe_installs_nothing)
+#endif /* AWS_USE_APPLE_NETWORK_FRAMEWORK */
