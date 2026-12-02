@@ -332,6 +332,11 @@ struct nw_socket {
      */
     bool connection_setup;
 
+    /* Set once nw_connection_cancel() has been called, so the connection is cancelled only once. A failed connection
+     * that is closing is cancelled early, before its in-flight sends complete, and the normal close path would cancel
+     * it again when the last write reference is released. Only accessed on the socket's event loop. */
+    bool connection_cancelled;
+
     /* Timeout task that is created on aws_socket_connect(). The task will be flagged to be canceled if the connection
      * succeed or failed. */
     struct nw_socket_timeout_args *timeout_args;
@@ -1026,6 +1031,16 @@ static void s_socket_impl_destroy(void *sock_ptr) {
     }
 }
 
+/* Cancels the nw_connection if this socket owns one and it hasn't been cancelled yet. Must run on the event loop. */
+static void s_cancel_nw_connection(struct nw_socket *nw_socket) {
+    if (nw_socket->mode != NWSM_CONNECTION || nw_socket->os_handle.nw_connection == NULL ||
+        nw_socket->connection_cancelled) {
+        return;
+    }
+    nw_socket->connection_cancelled = true;
+    nw_connection_cancel(nw_socket->os_handle.nw_connection);
+}
+
 static void s_process_socket_cancel_task(struct aws_task *task, void *arg, enum aws_task_status status) {
     (void)task;
     (void)status;
@@ -1048,7 +1063,7 @@ static void s_process_socket_cancel_task(struct aws_task *task, void *arg, enum 
         if (nw_socket->mode == NWSM_LISTENER) {
             nw_listener_cancel(nw_socket->os_handle.nw_listener);
         } else if (nw_socket->mode == NWSM_CONNECTION) {
-            nw_connection_cancel(nw_socket->os_handle.nw_connection);
+            s_cancel_nw_connection(nw_socket);
         }
     }
 
@@ -1490,7 +1505,22 @@ static void s_process_connection_state_changed_task(struct aws_task *task, void 
             nw_socket->last_error = crt_error_code;
             s_lock_socket_synced_data(nw_socket);
             s_set_socket_state(nw_socket, AWS_NW_SOCKET_STATE_ERROR);
+            bool is_closing = nw_socket->synced_data.state & AWS_NW_SOCKET_STATE_CLOSING;
             s_unlock_socket_synced_data(nw_socket);
+
+            /* aws_socket_close() only cancels the connection once every in-flight send has completed, but sends on a
+             * failed connection only complete once it is cancelled. If the socket is already closing, cancel now so
+             * those sends fail and release their write references. s_socket_close_fn() covers the other order, where
+             * the connection fails before the close. Don't cancel a failed connection that isn't closing: if the
+             * cancelled state arrived before aws_socket_close(), the close would never release its write reference. */
+            if (is_closing && state != nw_connection_state_cancelled) {
+                AWS_LOGF_DEBUG(
+                    AWS_LS_IO_SOCKET,
+                    "nw_socket=%p handle=%p: connection failed while closing, cancelling it.",
+                    (void *)nw_socket,
+                    (void *)nw_socket->os_handle.nw_connection);
+                s_cancel_nw_connection(nw_socket);
+            }
 
             if (!nw_socket->connection_setup) {
                 s_handle_on_connection_result(nw_socket, crt_error_code);
@@ -2422,9 +2452,24 @@ static int s_socket_close_fn(struct aws_socket *socket) {
         socket->state);
 
     if (nw_socket->synced_data.state < AWS_NW_SOCKET_STATE_CLOSING) {
+        bool has_failed = nw_socket->synced_data.state & AWS_NW_SOCKET_STATE_ERROR;
         // We would like to keep CONNECTED_READ so that we could continue processing any received data until the we
         // got the system callback indicates that the system connection has been closed in the receiving direction.
         s_set_socket_state(nw_socket, AWS_NW_SOCKET_STATE_CLOSING | AWS_NW_SOCKET_STATE_CONNECTED_READ);
+
+        /* The connection already failed, so sends still in flight will only complete once it is cancelled, and the
+         * close waits for them (see s_process_connection_state_changed_task). Cancel before releasing the write
+         * reference below, because that release can start the socket's teardown. A clean close without an error
+         * still waits for in-flight sends, so data such as a final DISCONNECT is still sent. */
+        if (has_failed) {
+            AWS_LOGF_DEBUG(
+                AWS_LS_IO_SOCKET,
+                "nw_socket=%p handle=%p: closing a failed connection, cancelling it.",
+                (void *)nw_socket,
+                (void *)nw_socket->os_handle.nw_connection);
+            s_cancel_nw_connection(nw_socket);
+        }
+
         s_socket_release_write_ref(nw_socket);
     }
     s_unlock_socket_synced_data(nw_socket);
@@ -2548,8 +2593,12 @@ static void s_handle_nw_connection_receive_completion_fn(
     // prevent schedule next read earlier.
     s_handle_incoming_data(nw_socket, crt_error_code, data, complete);
 
-    // keep reading from the system socket
-    s_schedule_next_read(nw_socket);
+    // Keep reading from the system socket, unless this receive failed. A receive on a failed connection fails
+    // immediately, so scheduling another one here would spin until the event loop processes the error above and
+    // closes the socket. The error is delivered once, through the readable task scheduled above.
+    if (!crt_error_code) {
+        s_schedule_next_read(nw_socket);
+    }
 
     s_socket_release_internal_ref(nw_socket);
 }
