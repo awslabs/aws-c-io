@@ -2028,8 +2028,11 @@ static int s_tls_server_multiple_connections_fn(struct aws_allocator *allocator,
     ASSERT_SUCCESS(aws_mutex_lock(&c_tester.mutex));
     ASSERT_SUCCESS(aws_condition_variable_wait_pred(
         &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &incoming_args));
+    ASSERT_SUCCESS(aws_condition_variable_wait_pred(
+        &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &outgoing_args));
     ASSERT_SUCCESS(aws_mutex_unlock(&c_tester.mutex));
     ASSERT_FALSE(incoming_args.error_invoked);
+    ASSERT_FALSE(outgoing_args.error_invoked);
 
     /* shut down */
     aws_channel_shutdown(incoming_args.channel, AWS_OP_SUCCESS);
@@ -2055,8 +2058,11 @@ static int s_tls_server_multiple_connections_fn(struct aws_allocator *allocator,
     ASSERT_SUCCESS(aws_mutex_lock(&c_tester.mutex));
     ASSERT_SUCCESS(aws_condition_variable_wait_pred(
         &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &incoming_args));
+    ASSERT_SUCCESS(aws_condition_variable_wait_pred(
+        &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &outgoing_args));
     ASSERT_SUCCESS(aws_mutex_unlock(&c_tester.mutex));
     ASSERT_FALSE(incoming_args.error_invoked);
+    ASSERT_FALSE(outgoing_args.error_invoked);
 
     /* shut down */
     aws_channel_shutdown(incoming_args.channel, AWS_OP_SUCCESS);
@@ -2447,8 +2453,11 @@ static int s_tls_certificate_chain_test(struct aws_allocator *allocator, void *c
     ASSERT_SUCCESS(aws_mutex_lock(&c_tester.mutex));
     ASSERT_SUCCESS(aws_condition_variable_wait_pred(
         &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &incoming_args));
+    ASSERT_SUCCESS(aws_condition_variable_wait_pred(
+        &c_tester.condition_variable, &c_tester.mutex, s_tls_channel_setup_predicate, &outgoing_args));
     ASSERT_SUCCESS(aws_mutex_unlock(&c_tester.mutex));
     ASSERT_FALSE(incoming_args.error_invoked);
+    ASSERT_FALSE(outgoing_args.error_invoked);
 
     /* shut down */
     aws_channel_shutdown(incoming_args.channel, AWS_OP_SUCCESS);
