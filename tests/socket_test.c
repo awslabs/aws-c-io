@@ -2859,3 +2859,47 @@ static int s_test_parse_ipv6_invalid_addresses(struct aws_allocator *allocator, 
 }
 
 AWS_TEST_CASE(parse_ipv6_invalid_addresses, s_test_parse_ipv6_invalid_addresses)
+
+#ifdef AWS_USE_APPLE_NETWORK_FRAMEWORK
+/*
+ * aws_socket_subscribe_to_readable_events() must install nothing when it fails.
+ */
+static void s_subscribe_failure_unused_readable(struct aws_socket *socket, int error_code, void *user_data) {
+    (void)socket;
+    (void)error_code;
+    (void)user_data;
+    /* Must never be invoked: the subscription it belongs to is expected to fail. */
+    AWS_FATAL_ASSERT(false);
+}
+
+static int s_test_socket_failed_subscribe_installs_nothing(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_io_library_init(allocator);
+
+    struct aws_socket_options options = {
+        .connect_timeout_ms = 3000,
+        .type = AWS_SOCKET_STREAM,
+        .domain = AWS_SOCKET_LOCAL,
+    };
+
+    struct aws_socket socket;
+    ASSERT_SUCCESS(aws_socket_init(&socket, allocator, &options));
+
+    /* Never connected: state is INIT, so CONNECTED_READ is not set. */
+    int sentinel_user_data = 0;
+    ASSERT_ERROR(
+        AWS_IO_SOCKET_NOT_CONNECTED,
+        aws_socket_subscribe_to_readable_events(&socket, s_subscribe_failure_unused_readable, &sentinel_user_data));
+
+    /* The failed subscription must have left no trace of itself behind. */
+    ASSERT_NULL(socket.readable_fn);
+    ASSERT_NULL(socket.readable_user_data);
+
+    aws_socket_clean_up(&socket);
+    aws_io_library_clean_up();
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(socket_failed_subscribe_installs_nothing, s_test_socket_failed_subscribe_installs_nothing)
+#endif /* AWS_USE_APPLE_NETWORK_FRAMEWORK */

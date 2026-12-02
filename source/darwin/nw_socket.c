@@ -1259,7 +1259,8 @@ static void s_process_incoming_data_task(struct aws_task *task, void *arg, enum 
                 (void *)nw_socket->os_handle.nw_connection);
         }
 
-        if (nw_socket->on_readable) {
+        /* A NULL base socket means the socket has been cleaned up, in which case there is nothing worth reading. */
+        if (socket && nw_socket->on_readable) {
             nw_socket->on_readable(socket, crt_error, nw_socket->on_readable_user_data);
         }
         s_unlock_base_socket(nw_socket);
@@ -2633,7 +2634,14 @@ static int s_socket_subscribe_to_readable_events_fn(
         (void *)nw_socket,
         (void *)nw_socket->os_handle.nw_connection);
 
-    return s_schedule_next_read(nw_socket);
+    int rc = s_schedule_next_read(nw_socket);
+    if (rc != AWS_OP_SUCCESS) {
+        socket->readable_fn = NULL;
+        socket->readable_user_data = NULL;
+        nw_socket->on_readable = NULL;
+        nw_socket->on_readable_user_data = NULL;
+    }
+    return rc;
 }
 
 // WARNING: This function should handle the locks carefully. aws_socket_read()&aws_socket_write() should always
