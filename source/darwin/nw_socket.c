@@ -1513,7 +1513,7 @@ static void s_process_connection_state_changed_task(struct aws_task *task, void 
              * those sends fail and release their write references. s_socket_close_fn() covers the other order, where
              * the connection fails before the close. Don't cancel a failed connection that isn't closing: if the
              * cancelled state arrived before aws_socket_close(), the close would never release its write reference. */
-            if (is_closing && state != nw_connection_state_cancelled) {
+            if (is_closing) {
                 AWS_LOGF_DEBUG(
                     AWS_LS_IO_SOCKET,
                     "nw_socket=%p handle=%p: connection failed while closing, cancelling it.",
