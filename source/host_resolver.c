@@ -107,6 +107,14 @@ int aws_host_resolver_record_connection_failure(
     return resolver->vtable->record_connection_failure(resolver, address);
 }
 
+int aws_host_resolver_apply_host_resolution_penalty(struct aws_host_resolver *resolver, const struct aws_host_resolver_connection_penalty *penalty) {
+    if (!resolver || !resolver->vtable || !resolver->vtable->apply_host_resolution_penalty) {
+        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    }
+
+    return resolver->vtable->apply_host_resolution_penalty(resolver, penalty);
+}
+
 /*
  * Used by both the resolver for its lifetime state as well as individual host entries for theirs.
  */

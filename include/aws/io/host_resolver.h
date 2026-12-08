@@ -84,6 +84,21 @@ struct aws_host_resolver_purge_host_options {
     void *user_data;
 };
 
+enum aws_host_resolver_connection_penalty_type {
+    AWS_HRHET_FATAL,
+    AWS_HRHET_MAJOR,
+    AWS_HRHET_CUSTOM,
+};
+
+struct aws_host_resolver_connection_penalty {
+    enum aws_host_resolver_connection_penalty_type type;
+
+    struct aws_byte_cursor host;
+    struct aws_byte_cursor address;
+
+    uint32_t custom_penalty_millis;
+};
+
 /** should you absolutely disdain the default implementation, feel free to implement your own. */
 struct aws_host_resolver_vtable {
     /** clean up everything you allocated, but not resolver itself. */
@@ -98,10 +113,18 @@ struct aws_host_resolver_vtable {
         const struct aws_host_resolution_config *config,
         void *user_data);
 
-    /** gives your implementation a hint that an address has some failed connections occurring. Do whatever you want (or
+    /**
+     * @deprecated gives your implementation a hint that an address has some failed connections occurring. Do whatever you want (or
      * nothing) about it.
      */
     int (*record_connection_failure)(struct aws_host_resolver *resolver, const struct aws_host_address *address);
+
+    /**
+     * API to signal that a particular resolved address represents a temporarily unhealthy host.  A penalized address
+     * will be avoided for a period of time (major or custom penalty types) or permanently (fatal) until forgotten about.
+     * This API is a generalization of the deprecated `record_connection_failure`
+     */
+    int (*apply_host_resolution_penalty)(struct aws_host_resolver *resolver, const struct aws_host_resolver_connection_penalty *penalty);
 
     /**
      * @Deprecated Use purge_cache_with_callback instead
@@ -226,11 +249,18 @@ AWS_IO_API int aws_host_resolver_resolve_host(
     void *user_data);
 
 /**
- * calls record_connection_failure on the vtable.
+ * @deprecated calls record_connection_failure on the vtable.
  */
 AWS_IO_API int aws_host_resolver_record_connection_failure(
     struct aws_host_resolver *resolver,
     const struct aws_host_address *address);
+
+/**
+ * Signal that a particular resolved address represents a temporarily unhealthy host.  A penalized address
+ * will be avoided for a period of time (major or custom penalty types) or permanently (fatal) until forgotten about.
+ * This API is a generalization of the deprecated `aws_host_resolver_record_connection_failure`
+ */
+AWS_IO_API int aws_host_resolver_apply_host_resolution_penalty(struct aws_host_resolver *resolver, const struct aws_host_resolver_connection_penalty *penalty);
 
 /**
  * @Deprecated Use purge_cache_with_callback instead
