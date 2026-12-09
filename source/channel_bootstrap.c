@@ -25,6 +25,20 @@
 #    pragma warning(disable : 4221)
 #endif
 
+struct shutdown_args_wrapper {
+    struct aws_allocator *allocator;
+    aws_socket_on_shutdown_complete_fn *wrapped_shutdown_function;
+    void *wrapped_shutdown_args;
+};
+
+static void s_aws_socket_wrapped_shutdown_complete(void *user_data) {
+    struct shutdown_args_wrapper *wrapper = user_data;
+
+    (*wrapper->wrapped_shutdown_function)(wrapper->wrapped_shutdown_args);
+
+    aws_mem_release(wrapper->allocator, wrapper);
+}
+
 // Define a macro to allocate and initialize a structure
 #define SETUP_SOCKET_SHUTDOWN_CALLBACKS(allocator, socket, struct_type, init_function, ...)                            \
     struct struct_type *shutdown_args = struct_type##_new(allocator, __VA_ARGS__);                                     \
