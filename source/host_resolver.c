@@ -1406,7 +1406,41 @@ static int s_default_resolver_apply_host_resolution_penalty(
         return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
     }
 
-    // TODO
+    struct default_host_resolver *default_host_resolver = resolver->impl;
+    aws_mutex_lock(&default_host_resolver->resolver_lock);
+
+    struct aws_hash_element *element = NULL;
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &penalty->host, &element);
+    if (element != NULL) {
+        struct host_entry *host_entry = element->value;
+        if (host_entry != NULL) {
+            aws_mutex_lock(&host_entry->entry_lock);
+
+            struct aws_hash_element *address_element = NULL;
+            aws_hash_table_find(&host_entry->address_entries, &penalty->address, &address_element);
+            if (address_element != NULL) {
+                struct aws_host_address_cache_entry *address_entry = address_element->value;
+                if (address_entry != NULL) {
+                    switch (penalty->type) {
+                        case AWS_HRHET_ESTABLISHMENT_FAILURE:
+                            s_update_address_health(address_entry, AWS_HAHS_UNHEALTHY);
+                            break;
+
+                        case AWS_HRHET_FATAL:
+                            s_update_address_health(address_entry, AWS_HAHS_FATALLY_UNHEALTHY);
+                            break;
+
+                        default:
+                            break;
+                    }
+                }
+            }
+
+            aws_mutex_unlock(&host_entry->entry_lock);
+        }
+    }
+
+    aws_mutex_unlock(&default_host_resolver->resolver_lock);
 
     return AWS_OP_SUCCESS;
 }
