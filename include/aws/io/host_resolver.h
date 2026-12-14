@@ -26,6 +26,30 @@ enum aws_get_host_address_flags {
     AWS_GET_HOST_ADDRESS_COUNT_RECORD_TYPE_AAAA = 0x00000002
 };
 
+enum aws_host_resolver_connection_penalty_type {
+    /**
+     * Avoid the address until TTL expiration.  Address can be promoted to healthy if nothing better exists.  This
+     * is equivalent to calling `record_connection_failure`.
+     */
+    AWS_HRHET_ESTABLISHMENT_FAILURE,
+
+    /** Avoid the address until forgotten about.  Address cannot be promoted to healthy. */
+    AWS_HRHET_FATAL,
+};
+
+struct aws_host_resolver_connection_penalty {
+    enum aws_host_resolver_connection_penalty_type type;
+
+    struct aws_byte_cursor host;
+    struct aws_byte_cursor address;
+};
+
+enum aws_host_address_health_category_type {
+    AWS_HAHCT_HEALTHY,
+    AWS_HAHCT_UNHEALTHY,
+    AWS_HAHCT_UNKNOWN,
+};
+
 struct aws_string;
 
 struct aws_host_address {
@@ -84,27 +108,6 @@ struct aws_host_resolver_purge_host_options {
     void *user_data;
 };
 
-enum aws_host_resolver_connection_penalty_type {
-    AWS_HRHET_FATAL,
-    AWS_HRHET_MAJOR,
-    AWS_HRHET_CUSTOM,
-};
-
-struct aws_host_resolver_connection_penalty {
-    enum aws_host_resolver_connection_penalty_type type;
-
-    struct aws_byte_cursor host;
-    struct aws_byte_cursor address;
-
-    uint32_t custom_penalty_millis;
-};
-
-enum aws_host_resolver_address_health_category_type {
-    AWS_HRAHCT_HEALTHY,
-    AWS_HRAHCT_UNHEALTHY,
-    AWS_HRAHCT_UNKNOWN,
-};
-
 /** should you absolutely disdain the default implementation, feel free to implement your own. */
 struct aws_host_resolver_vtable {
     /** clean up everything you allocated, but not resolver itself. */
@@ -127,7 +130,7 @@ struct aws_host_resolver_vtable {
 
     /**
      * API to signal that a particular resolved address represents a temporarily unhealthy host.  A penalized address
-     * will be avoided for a period of time (major or custom penalty types) or permanently (fatal) until forgotten
+     * will be avoided for a period of time or permanently (fatal) until forgotten
      * about. This API is a generalization of the deprecated `record_connection_failure`
      */
     int (*apply_host_resolution_penalty)(
@@ -137,7 +140,7 @@ struct aws_host_resolver_vtable {
     /**
      * Checks the healthy/unhealthy status of an address from the resolver's perspective
      */
-    enum aws_host_resolver_address_health_category_type (*check_address_health)(
+    enum aws_host_address_health_category_type (*check_address_health)(
         struct aws_host_resolver *resolver,
         struct aws_byte_cursor host,
         struct aws_byte_cursor address);
@@ -287,7 +290,7 @@ AWS_IO_API int aws_host_resolver_check_address_health(
     struct aws_host_resolver *resolver,
     struct aws_byte_cursor host,
     struct aws_byte_cursor address,
-    enum aws_host_resolver_address_health_category_type *category);
+    enum aws_host_address_health_category_type *category);
 
 /**
  * @Deprecated Use purge_cache_with_callback instead

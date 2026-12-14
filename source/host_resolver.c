@@ -121,12 +121,12 @@ int aws_host_resolver_check_address_health(
     struct aws_host_resolver *resolver,
     struct aws_byte_cursor host,
     struct aws_byte_cursor address,
-    enum aws_host_resolver_address_health_category_type *category) {
+    enum aws_host_address_health_category_type *category) {
     if (!resolver || !category) {
         return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
     }
 
-    *category = AWS_HRAHCT_UNKNOWN;
+    *category = AWS_HAHCT_UNKNOWN;
     if (resolver->vtable->check_address_health) {
         *category = resolver->vtable->check_address_health(resolver, host, address);
     }
@@ -202,6 +202,7 @@ struct host_entry {
 enum host_address_health_state {
     AWS_HAHS_HEALTHY,
     AWS_HAHS_UNHEALTHY,
+    AWS_HAHS_FATALLY_UNHEALTHY,
 };
 
 /*
@@ -548,19 +549,24 @@ static uint64_t s_get_system_time_for_default_resolver(struct aws_host_resolver 
 static struct aws_linked_list *s_aws_host_entry_get_vending_list_for(
     struct host_entry *host_entry,
     struct aws_host_address_cache_entry *new_entry) {
-    if (new_entry->state == AWS_HAHS_HEALTHY) {
-        if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
-            return &host_entry->healthy_aaaa_addresses;
-        } else {
-            return &host_entry->healthy_a_addresses;
-        }
-    } else {
-        if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
-            return &host_entry->unhealthy_aaaa_addresses;
-        } else {
-            return &host_entry->unhealthy_a_addresses;
-        }
+    switch (new_entry->state) {
+        case AWS_HAHS_HEALTHY:
+            if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
+                return &host_entry->healthy_aaaa_addresses;
+            } else {
+                return &host_entry->healthy_a_addresses;
+            }
+        case AWS_HAHS_UNHEALTHY:
+            if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
+                return &host_entry->unhealthy_aaaa_addresses;
+            } else {
+                return &host_entry->unhealthy_a_addresses;
+            }
+        default:
+            break;
     }
+
+    return NULL;
 }
 
 static void s_aws_host_entry_seat_address_cache_entry_back(
@@ -571,13 +577,26 @@ static void s_aws_host_entry_seat_address_cache_entry_back(
     }
 
     struct aws_linked_list *dest_list = s_aws_host_entry_get_vending_list_for(host_entry, new_entry);
-    aws_linked_list_push_back(dest_list, &new_entry->node);
+    if (dest_list != NULL) {
+        aws_linked_list_push_back(dest_list, &new_entry->node);
+    }
 }
 
-static void s_host_entry_try_promote_address(
-    uint64_t now,
-    struct aws_linked_list *unhealthy_addresses,
-    struct aws_linked_list *healthy_addresses) {
+static void s_update_address_health(struct aws_host_address_cache_entry *entry, enum host_address_health_state status) {
+    if (status == AWS_HAHS_UNHEALTHY) {
+        ++entry->address.connection_failure_count;
+    }
+
+    if (entry->state == status || entry->state == AWS_HAHS_FATALLY_UNHEALTHY) {
+        return;
+    }
+
+    entry->state = status;
+
+    s_aws_host_entry_seat_address_cache_entry_back(entry->entry, entry);
+}
+
+static void s_host_entry_try_promote_address(uint64_t now, struct aws_linked_list *unhealthy_addresses) {
     struct aws_host_address_cache_entry *promote_entry = NULL;
     for (struct aws_linked_list_node *iter = aws_linked_list_begin(unhealthy_addresses);
          iter != aws_linked_list_end(unhealthy_addresses);
@@ -590,9 +609,7 @@ static void s_host_entry_try_promote_address(
     }
 
     if (promote_entry != NULL) {
-        promote_entry->state = AWS_HAHS_HEALTHY;
-        aws_linked_list_remove(&promote_entry->node);
-        aws_linked_list_push_back(healthy_addresses, &promote_entry->node);
+        s_update_address_health(promote_entry, AWS_HAHS_HEALTHY);
     }
 }
 
@@ -645,12 +662,11 @@ static void s_process_expiration_and_promotion(struct host_entry *host_entry) {
 
     // promote an unhealthy address if we're out of healthy
     if (aws_linked_list_empty(&host_entry->healthy_aaaa_addresses)) {
-        s_host_entry_try_promote_address(
-            now, &host_entry->unhealthy_aaaa_addresses, &host_entry->healthy_aaaa_addresses);
+        s_host_entry_try_promote_address(now, &host_entry->unhealthy_aaaa_addresses);
     }
 
     if (aws_linked_list_empty(&host_entry->healthy_a_addresses)) {
-        s_host_entry_try_promote_address(now, &host_entry->unhealthy_a_addresses, &host_entry->healthy_a_addresses);
+        s_host_entry_try_promote_address(now, &host_entry->unhealthy_a_addresses);
     }
 }
 
@@ -704,21 +720,6 @@ static int s_resolver_purge_host_cache(
     return AWS_OP_SUCCESS;
 }
 
-static void s_mark_address_as_unhealthy(struct aws_host_address_cache_entry *entry) {
-    ++entry->address.connection_failure_count;
-
-    if (entry->state == AWS_HAHS_UNHEALTHY) {
-        return;
-    }
-
-    entry->state = AWS_HAHS_UNHEALTHY;
-    if (aws_linked_list_node_is_in_list(&entry->node)) {
-        aws_linked_list_remove(&entry->node);
-    }
-
-    s_aws_host_entry_seat_address_cache_entry_back(entry->entry, entry);
-}
-
 static int resolver_record_connection_failure(
     struct aws_host_resolver *resolver,
     const struct aws_host_address *address) {
@@ -756,7 +757,8 @@ static int resolver_record_connection_failure(
             entry_element != NULL) {
             struct aws_host_address_cache_entry *cached_address_entry = entry_element->value;
             if (cached_address_entry != NULL) {
-                s_mark_address_as_unhealthy(cached_address_entry);
+                s_update_address_health(cached_address_entry, AWS_HAHS_UNHEALTHY);
+                ;
             }
         }
 
@@ -1397,11 +1399,67 @@ static size_t default_get_host_address_count(
     return address_count;
 }
 
+static int s_default_resolver_apply_host_resolution_penalty(
+    struct aws_host_resolver *resolver,
+    const struct aws_host_resolver_connection_penalty *penalty) {
+    if (resolver == NULL || penalty == NULL) {
+        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    }
+
+    // TODO
+
+    return AWS_OP_SUCCESS;
+}
+
+static enum aws_host_address_health_category_type s_default_resolver_check_address_health(
+    struct aws_host_resolver *resolver,
+    struct aws_byte_cursor host,
+    struct aws_byte_cursor address) {
+
+    enum aws_host_address_health_category_type health_category = AWS_HAHCT_UNKNOWN;
+    if (resolver == NULL) {
+        return health_category;
+    }
+
+    struct default_host_resolver *default_host_resolver = resolver->impl;
+    aws_mutex_lock(&default_host_resolver->resolver_lock);
+
+    struct aws_hash_element *element = NULL;
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &host, &element);
+    if (element != NULL) {
+        struct host_entry *host_entry = element->value;
+        if (host_entry != NULL) {
+            aws_mutex_lock(&host_entry->entry_lock);
+
+            struct aws_hash_element *address_element = NULL;
+            aws_hash_table_find(&host_entry->address_entries, &address, &address_element);
+            if (address_element != NULL) {
+                struct aws_host_address_cache_entry *address_entry = address_element->value;
+                if (address_entry != NULL) {
+                    if (address_entry->state == AWS_HAHS_HEALTHY) {
+                        health_category = AWS_HAHCT_HEALTHY;
+                    } else {
+                        health_category = AWS_HAHCT_UNHEALTHY;
+                    }
+                }
+            }
+
+            aws_mutex_unlock(&host_entry->entry_lock);
+        }
+    }
+
+    aws_mutex_unlock(&default_host_resolver->resolver_lock);
+
+    return health_category;
+}
+
 static struct aws_host_resolver_vtable s_vtable = {
     .purge_cache = s_resolver_purge_cache,
     .purge_cache_with_callback = s_resolver_purge_cache_with_callback,
     .resolve_host = default_resolve_host,
     .record_connection_failure = resolver_record_connection_failure,
+    .apply_host_resolution_penalty = s_default_resolver_apply_host_resolution_penalty,
+    .check_address_health = s_default_resolver_check_address_health,
     .get_host_address_count = default_get_host_address_count,
     .destroy = resolver_destroy,
     .purge_host_cache = s_resolver_purge_host_cache,
