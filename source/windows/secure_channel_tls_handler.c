@@ -1351,6 +1351,9 @@ static int s_do_application_data_decrypt(struct aws_channel_handler *handler) {
                 &output_buffers_desc,
                 &sc_handler->ctx_ret_flags,
                 NULL);
+            for (size_t i = 0; i < output_buffers_desc.cBuffers; ++i) {
+                FreeContextBuffer(output_buffers[i].pvBuffer);
+            }
             if (status == SEC_E_OK) {
                 error = AWS_OP_SUCCESS;
                 /* If renegotiating InitializeSecurityContextA returns SECBUFFER_EXTRA data, we should process it as
@@ -1370,7 +1373,7 @@ static int s_do_application_data_decrypt(struct aws_channel_handler *handler) {
                     "id=%p: Error InitializeSecurityContext after renegotiation. status %d",
                     (void *)handler,
                     (int)status);
-                error = AWS_OP_ERR;
+                error = aws_raise_error(s_determine_sspi_error(status));
                 break;
             }
         }
