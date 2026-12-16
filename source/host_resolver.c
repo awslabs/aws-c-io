@@ -1423,6 +1423,7 @@ static int s_default_resolver_apply_host_resolution_penalty(
                 if (address_entry != NULL) {
                     switch (penalty->type) {
                         case AWS_HRHET_ESTABLISHMENT_FAILURE:
+                        case AWS_HRHET_MAJOR:
                             s_update_address_health(address_entry, AWS_HAHS_UNHEALTHY);
                             break;
 

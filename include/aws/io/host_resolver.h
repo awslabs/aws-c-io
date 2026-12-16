@@ -35,6 +35,12 @@ enum aws_host_resolver_connection_penalty_type {
 
     /** Avoid the address until forgotten about.  Address cannot be promoted to healthy. */
     AWS_HRHET_FATAL,
+
+    /**
+     * Avoid the address until TTL expiration.  Address can be promoted to healthy if nothing better exists.  For now,
+     * this is equivalent to AWS_HRHET_ESTABLISHMENT_FAILURE, but is subject to future change.
+     */
+    AWS_HRHET_MAJOR,
 };
 
 struct aws_host_resolver_connection_penalty {
