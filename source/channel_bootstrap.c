@@ -750,9 +750,8 @@ static void s_on_client_connection_established(struct aws_socket *socket, int er
         struct aws_host_address host_address;
         host_address.host = connection_args->remote_host;
         host_address.address = aws_string_new_from_c_str(allocator, socket->remote_endpoint.address);
-        host_address.record_type = connection_args->outgoing_options.domain == AWS_SOCKET_IPV6
-                                       ? AWS_ADDRESS_RECORD_TYPE_AAAA
-                                       : AWS_ADDRESS_RECORD_TYPE_A;
+        host_address.record_type =
+            socket->options.domain == AWS_SOCKET_IPV6 ? AWS_ADDRESS_RECORD_TYPE_AAAA : AWS_ADDRESS_RECORD_TYPE_A;
 
         if (host_address.address) {
             AWS_LOGF_DEBUG(
