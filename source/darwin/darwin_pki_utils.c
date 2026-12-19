@@ -778,15 +778,10 @@ int aws_secitem_import_cert_and_key(
      */
     key_attributes =
         CFDictionaryCreateMutable(cf_alloc, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    if (!key_attributes) {
-        AWS_LOGF_ERROR(AWS_LS_IO_PKI, "Failed creating private key attributes dictionary.");
-        aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
-        goto done;
-    }
     CFDictionaryAddValue(key_attributes, kSecAttrKeyClass, kSecAttrKeyClassPrivate);
     CFDictionaryAddValue(key_attributes, kSecAttrKeyType, key_type);
     key_ref = SecKeyCreateWithData(key_data, key_attributes, &error);
-    if (error || !key_ref) {
+    if (!key_ref) {
         AWS_LOGF_ERROR(AWS_LS_IO_PKI, "Failed creating SecKeyRef from key_data.");
         aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
         goto done;
@@ -794,11 +789,6 @@ int aws_secitem_import_cert_and_key(
 
     // Get the hash of the public key stored within the private key by extracting it from the key_ref's attributes
     key_copied_attributes = SecKeyCopyAttributes(key_ref);
-    if (!key_copied_attributes) {
-        AWS_LOGF_ERROR(AWS_LS_IO_PKI, "Failed copying private key attributes.");
-        aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
-        goto done;
-    }
     // application_label_ref does not need to be released. It gets released when key_copied_attributes is released.
     application_label_ref = (CFDataRef)CFDictionaryGetValue(key_copied_attributes, kSecAttrApplicationLabel);
     if (!application_label_ref) {
