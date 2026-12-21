@@ -181,6 +181,7 @@ int aws_import_trusted_certificates(
     const struct aws_byte_cursor *certificates_blob,
     HCERTSTORE *cert_store) {
     struct aws_array_list certificates;
+    AWS_ZERO_STRUCT(certificates);
     *cert_store = NULL;
     int result = AWS_OP_ERR;
 
