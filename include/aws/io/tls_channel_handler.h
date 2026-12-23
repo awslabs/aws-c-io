@@ -81,6 +81,7 @@ enum aws_tls_signature_algorithm {
     AWS_TLS_SIGNATURE_UNKNOWN,
     AWS_TLS_SIGNATURE_RSA,
     AWS_TLS_SIGNATURE_ECDSA,
+    AWS_TLS_SIGNATURE_RSA_PSS,
 };
 
 /**
