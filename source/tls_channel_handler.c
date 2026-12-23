@@ -996,6 +996,7 @@ const char *aws_tls_signature_algorithm_str(enum aws_tls_signature_algorithm sig
     switch (signature) {
         case (AWS_TLS_SIGNATURE_RSA): return "RSA";
         case (AWS_TLS_SIGNATURE_ECDSA): return "ECDSA";
+        case (AWS_TLS_SIGNATURE_RSA_PSS): return "RSA_PSS";
         default: return "<UNKNOWN SIGNATURE ALGORITHM>";
     }
     /* clang-format on */

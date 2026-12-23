@@ -805,6 +805,9 @@ static enum aws_tls_signature_algorithm s_s2n_to_aws_signature_algorithm(s2n_tls
             return AWS_TLS_SIGNATURE_RSA;
         case S2N_TLS_SIGNATURE_ECDSA:
             return AWS_TLS_SIGNATURE_ECDSA;
+        case S2N_TLS_SIGNATURE_RSA_PSS_RSAE:
+        case S2N_TLS_SIGNATURE_RSA_PSS_PSS:
+            return AWS_TLS_SIGNATURE_RSA_PSS;
         default:
             return AWS_TLS_SIGNATURE_UNKNOWN;
     }
@@ -1580,52 +1583,27 @@ static struct aws_tls_ctx *s_tls_ctx_new(
     }
 
     const char *security_policy = NULL;
-    if (options->custom_key_op_handler != NULL) {
-        /* When custom_key_op_handler is set, don't use security policy that allow TLS 1.3.
-         * This hack is necessary until our PKCS#11 custom_key_op_handler supports RSA PSS */
-        switch (options->minimum_tls_version) {
-            case AWS_IO_SSLv3:
-                security_policy = "CloudFront-SSL-v-3";
-                break;
-            case AWS_IO_TLSv1:
-                security_policy = "CloudFront-TLS-1-0-2014";
-                break;
-            case AWS_IO_TLSv1_1:
-                security_policy = "ELBSecurityPolicy-TLS-1-1-2017-01";
-                break;
-            case AWS_IO_TLSv1_2:
-                security_policy = "ELBSecurityPolicy-TLS-1-2-Ext-2018-06";
-                break;
-            case AWS_IO_TLSv1_3:
-                AWS_LOGF_ERROR(AWS_LS_IO_TLS, "TLS 1.3 with PKCS#11 is not supported yet.");
-                aws_raise_error(AWS_IO_TLS_VERSION_UNSUPPORTED);
-                goto cleanup_s2n_config;
-            case AWS_IO_TLS_VER_SYS_DEFAULTS:
-            default:
-                security_policy = "ELBSecurityPolicy-TLS-1-1-2017-01";
-        }
-    } else {
-        /* No custom_key_op_handler is set, use normal security policies */
-        switch (options->minimum_tls_version) {
-            case AWS_IO_SSLv3:
-                security_policy = "AWS-CRT-SDK-SSLv3.0-2023";
-                break;
-            case AWS_IO_TLSv1:
-                security_policy = "AWS-CRT-SDK-TLSv1.0-2023";
-                break;
-            case AWS_IO_TLSv1_1:
-                security_policy = "AWS-CRT-SDK-TLSv1.1-2023";
-                break;
-            case AWS_IO_TLSv1_2:
-                security_policy = "AWS-CRT-SDK-TLSv1.2-2025-PQ";
-                break;
-            case AWS_IO_TLSv1_3:
-                security_policy = "AWS-CRT-SDK-TLSv1.3-2025-PQ";
-                break;
-            case AWS_IO_TLS_VER_SYS_DEFAULTS:
-            default:
-                security_policy = "AWS-CRT-SDK-TLSv1.0-2025-PQ";
-        }
+    /* Use the modern security policies for every key, including PKCS#11 custom_key_op_handler keys.
+     * The PKCS#11 signer supports both ECDSA and RSA-PSS, so TLS 1.3 works with a token key. */
+    switch (options->minimum_tls_version) {
+        case AWS_IO_SSLv3:
+            security_policy = "AWS-CRT-SDK-SSLv3.0-2023";
+            break;
+        case AWS_IO_TLSv1:
+            security_policy = "AWS-CRT-SDK-TLSv1.0-2023";
+            break;
+        case AWS_IO_TLSv1_1:
+            security_policy = "AWS-CRT-SDK-TLSv1.1-2023";
+            break;
+        case AWS_IO_TLSv1_2:
+            security_policy = "AWS-CRT-SDK-TLSv1.2-2025-PQ";
+            break;
+        case AWS_IO_TLSv1_3:
+            security_policy = "AWS-CRT-SDK-TLSv1.3-2025-PQ";
+            break;
+        case AWS_IO_TLS_VER_SYS_DEFAULTS:
+        default:
+            security_policy = "AWS-CRT-SDK-TLSv1.0-2025-PQ";
     }
 
     switch (options->cipher_pref) {
