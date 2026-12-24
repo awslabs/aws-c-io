@@ -861,6 +861,102 @@ static int s_test_channel_connect_some_hosts_timeout(struct aws_allocator *alloc
 
 AWS_TEST_CASE(channel_connect_some_hosts_timeout, s_test_channel_connect_some_hosts_timeout);
 
+/* A refused IPv4 address must leave the resolver's good A records even when the socket options ask for IPv6, which is
+ * aws-crt-java's default domain. Recorded as an AAAA record, it was not found and was handed out again. */
+static int s_test_channel_connect_failure_records_address_family(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    aws_io_library_init(allocator);
+
+    struct aws_event_loop_group_options elg_options = {
+        .loop_count = 1,
+    };
+    struct aws_event_loop_group *event_loop_group = aws_event_loop_group_new(allocator, &elg_options);
+
+    struct aws_string *host = aws_string_new_from_c_str(allocator, "refusing.example.com");
+
+    /* one resolve only: a refresh with no good address left would hand the failed one back */
+    struct mock_dns_resolver mock_dns_resolver;
+    ASSERT_SUCCESS(mock_dns_resolver_init(&mock_dns_resolver, 1, allocator));
+
+    struct aws_host_resolution_config mock_resolver_config = {
+        .max_ttl = 60,
+        .impl = mock_dns_resolve,
+        .impl_data = &mock_dns_resolver,
+        .resolve_frequency_ns = aws_timestamp_convert(60, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_NANOS, NULL),
+    };
+
+    /* nothing listens on 127.0.0.1:1567, as in outgoing_tcp_sock_error */
+    struct aws_host_address refusing_address = {
+        .address = aws_string_new_from_c_str(allocator, "127.0.0.1"),
+        .allocator = allocator,
+        .host = host,
+        .record_type = AWS_ADDRESS_RECORD_TYPE_A,
+    };
+
+    struct aws_array_list address_list;
+    ASSERT_SUCCESS(aws_array_list_init_dynamic(&address_list, allocator, 1, sizeof(struct aws_host_address)));
+    ASSERT_SUCCESS(aws_array_list_push_back(&address_list, &refusing_address));
+    ASSERT_SUCCESS(mock_dns_resolver_append_address_list(&mock_dns_resolver, &address_list));
+
+    struct aws_host_resolver_default_options resolver_options = {
+        .el_group = event_loop_group,
+        .max_entries = 8,
+    };
+    struct aws_host_resolver *resolver = aws_host_resolver_new_default(allocator, &resolver_options);
+
+    struct aws_client_bootstrap_options bootstrap_options = {
+        .event_loop_group = event_loop_group,
+        .host_resolver = resolver,
+        .host_resolution_config = &mock_resolver_config,
+    };
+    struct aws_client_bootstrap *bootstrap = aws_client_bootstrap_new(allocator, &bootstrap_options);
+    ASSERT_NOT_NULL(bootstrap);
+
+    struct aws_socket_options options;
+    AWS_ZERO_STRUCT(options);
+    options.connect_timeout_ms = 10000;
+    options.type = AWS_SOCKET_STREAM;
+    options.domain = AWS_SOCKET_IPV6;
+
+    struct aws_mutex mutex = AWS_MUTEX_INIT;
+    struct channel_connect_test_args callback_data = {
+        .mutex = &mutex,
+        .cv = AWS_CONDITION_VARIABLE_INIT,
+    };
+
+    struct aws_socket_channel_bootstrap_options channel_options;
+    AWS_ZERO_STRUCT(channel_options);
+    channel_options.bootstrap = bootstrap;
+    channel_options.host_name = aws_string_c_str(host);
+    channel_options.port = 1567;
+    channel_options.socket_options = &options;
+    channel_options.setup_callback = s_test_channel_connect_some_hosts_timeout_setup;
+    channel_options.shutdown_callback = s_test_channel_connect_some_hosts_timeout_shutdown;
+    channel_options.user_data = &callback_data;
+
+    ASSERT_SUCCESS(aws_client_bootstrap_new_socket_channel(&channel_options));
+
+    ASSERT_SUCCESS(aws_mutex_lock(&mutex));
+    ASSERT_SUCCESS(aws_condition_variable_wait_pred(&callback_data.cv, &mutex, s_setup_complete_pred, &callback_data));
+    ASSERT_SUCCESS(aws_mutex_unlock(&mutex));
+    ASSERT_INT_EQUALS(AWS_IO_SOCKET_CONNECTION_REFUSED, callback_data.error_code);
+
+    ASSERT_UINT_EQUALS(
+        0, aws_host_resolver_get_host_address_count(resolver, host, AWS_GET_HOST_ADDRESS_COUNT_RECORD_TYPE_A));
+
+    aws_client_bootstrap_release(bootstrap);
+    aws_host_resolver_release(resolver);
+    mock_dns_resolver_clean_up(&mock_dns_resolver);
+    aws_event_loop_group_release(event_loop_group);
+
+    aws_io_library_clean_up();
+
+    return 0;
+}
+
+AWS_TEST_CASE(channel_connect_failure_records_address_family, s_test_channel_connect_failure_records_address_family);
+
 /* This is a regression test. The channel didn't used to do anything to keep the event-loop alive.
  * So if the event-loop-group was released before the channel, the loops would get destroyed,
  * then the channel would try to schedule its own destruction task on the loop and crash. */
