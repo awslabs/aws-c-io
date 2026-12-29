@@ -781,6 +781,11 @@ int aws_secitem_import_cert_and_key(
     CFDictionaryAddValue(key_attributes, kSecAttrKeyClass, kSecAttrKeyClassPrivate);
     CFDictionaryAddValue(key_attributes, kSecAttrKeyType, key_type);
     key_ref = SecKeyCreateWithData(key_data, key_attributes, &error);
+    if (!key_ref) {
+        AWS_LOGF_ERROR(AWS_LS_IO_PKI, "Failed creating SecKeyRef from key_data.");
+        aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
+        goto done;
+    }
 
     // Get the hash of the public key stored within the private key by extracting it from the key_ref's attributes
     key_copied_attributes = SecKeyCopyAttributes(key_ref);
@@ -812,9 +817,11 @@ int aws_secitem_import_cert_and_key(
         AWS_LOGF_ERROR(
             AWS_LS_IO_PKI,
             "SecIdentityCreate failed to create a SecIdentityRef from provided certificate and private key.");
+        aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
     } else if ((identity = sec_identity_create(identity_ref)) == NULL) {
         AWS_LOGF_ERROR(
             AWS_LS_IO_PKI, "sec_identity_create failed to create a sec_identity_t from provided SecIdentityRef.");
+        aws_raise_error(AWS_ERROR_SYS_CALL_FAILURE);
     } else {
         AWS_LOGF_INFO(AWS_LS_IO_PKI, "Successfully created identity using SecIdentityCreate.");
         *secitem_identity = identity;
@@ -853,7 +860,6 @@ done:
     aws_cf_release(key_copied_attributes);
     aws_cf_release(key_data);
     aws_cf_release(key_ref);
-    aws_cf_release(key_type);
     aws_cf_release(key_label_ref);
 
     // Zero out the array list and release it
