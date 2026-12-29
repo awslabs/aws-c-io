@@ -1095,6 +1095,68 @@ int aws_get_prefix_to_rsa_sig(enum aws_tls_hash_algorithm digest_alg, struct aws
     return AWS_OP_SUCCESS;
 }
 
+/*
+ * Fill in the RSASSA-PSS parameters for the given digest. TLS uses a salt length equal to the digest
+ * length and MGF1 over the same digest, so the params follow directly from digest_alg.
+ */
+static int s_pkcs11_rsa_pss_params(enum aws_tls_hash_algorithm digest_alg, CK_RSA_PKCS_PSS_PARAMS *out_params) {
+    switch (digest_alg) {
+        case AWS_TLS_HASH_SHA256:
+            out_params->hashAlg = CKM_SHA256;
+            out_params->mgf = CKG_MGF1_SHA256;
+            out_params->sLen = 32;
+            break;
+        case AWS_TLS_HASH_SHA384:
+            out_params->hashAlg = CKM_SHA384;
+            out_params->mgf = CKG_MGF1_SHA384;
+            out_params->sLen = 48;
+            break;
+        case AWS_TLS_HASH_SHA512:
+            out_params->hashAlg = CKM_SHA512;
+            out_params->mgf = CKG_MGF1_SHA512;
+            out_params->sLen = 64;
+            break;
+        default:
+            return aws_raise_error(AWS_IO_TLS_DIGEST_ALGORITHM_UNSUPPORTED);
+    }
+    return AWS_OP_SUCCESS;
+}
+
+static int s_pkcs11_sign_rsa_pss(
+    struct aws_pkcs11_lib *pkcs11_lib,
+    CK_SESSION_HANDLE session_handle,
+    CK_OBJECT_HANDLE key_handle,
+    struct aws_byte_cursor digest_data,
+    struct aws_allocator *allocator,
+    enum aws_tls_hash_algorithm digest_alg,
+    struct aws_byte_buf *out_signature) {
+
+    CK_RSA_PKCS_PSS_PARAMS pss_params;
+    AWS_ZERO_STRUCT(pss_params);
+    if (s_pkcs11_rsa_pss_params(digest_alg, &pss_params)) {
+        AWS_LOGF_ERROR(
+            AWS_LS_IO_PKCS11,
+            "id=%p session=%lu: Unsupported digest '%s' for PKCS#11 RSA-PSS signing. "
+            "Supported digests are: SHA256, SHA384 and SHA512. AWS error: %s",
+            (void *)pkcs11_lib,
+            session_handle,
+            aws_tls_hash_algorithm_str(digest_alg),
+            aws_error_name(aws_last_error()));
+        return AWS_OP_ERR;
+    }
+
+    /* RSA-PSS signs the bare digest: the token applies the EMSA-PSS encoding (salt, MGF1) and raw RSA.
+     * No DigestInfo prefix, unlike PKCS#1 v1.5. */
+    CK_MECHANISM mechanism = {
+        .mechanism = CKM_RSA_PKCS_PSS,
+        .pParameter = &pss_params,
+        .ulParameterLen = sizeof(pss_params),
+    };
+
+    return s_pkcs11_sign_helper(
+        pkcs11_lib, session_handle, key_handle, mechanism, digest_data, allocator, out_signature);
+}
+
 static int s_pkcs11_sign_rsa(
     struct aws_pkcs11_lib *pkcs11_lib,
     CK_SESSION_HANDLE session_handle,
@@ -1105,15 +1167,20 @@ static int s_pkcs11_sign_rsa(
     enum aws_tls_signature_algorithm signature_alg,
     struct aws_byte_buf *out_signature) {
 
-    if (signature_alg != AWS_TLS_SIGNATURE_RSA) {
+    if (signature_alg != AWS_TLS_SIGNATURE_RSA && signature_alg != AWS_TLS_SIGNATURE_RSA_PSS) {
         AWS_LOGF_ERROR(
             AWS_LS_IO_PKCS11,
             "id=%p session=%lu: Signature algorithm '%s' is currently unsupported for PKCS#11 RSA keys. "
-            "Supported algorithms are: RSA",
+            "Supported algorithms are: RSA, RSA_PSS",
             (void *)pkcs11_lib,
             session_handle,
             aws_tls_signature_algorithm_str(signature_alg));
         return aws_raise_error(AWS_IO_TLS_SIGNATURE_ALGORITHM_UNSUPPORTED);
+    }
+
+    if (signature_alg == AWS_TLS_SIGNATURE_RSA_PSS) {
+        return s_pkcs11_sign_rsa_pss(
+            pkcs11_lib, session_handle, key_handle, digest_data, allocator, digest_alg, out_signature);
     }
 
     struct aws_byte_cursor prefix;
