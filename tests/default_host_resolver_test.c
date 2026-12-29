@@ -682,9 +682,47 @@ static int s_test_resolver_ttls_fn(struct aws_allocator *allocator, void *ctx) {
 
 AWS_TEST_CASE(test_resolver_ttls, s_test_resolver_ttls_fn)
 
-static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *allocator, void *ctx) {
-    (void)ctx;
+typedef int(aws_mark_address_unhealthy_fn)(struct aws_host_resolver *resolver, struct aws_host_address *address);
 
+static int s_aws_mark_address_unhealthy_connect_failure(
+    struct aws_host_resolver *resolver,
+    struct aws_host_address *address) {
+    ASSERT_SUCCESS(aws_host_resolver_record_connection_failure(resolver, address));
+
+    return AWS_OP_SUCCESS;
+}
+
+static int s_aws_mark_address_unhealthy_via_establishment_failure_penalty(
+    struct aws_host_resolver *resolver,
+    struct aws_host_address *address) {
+    struct aws_host_resolver_connection_penalty penalty = {
+        .type = AWS_HRHET_ESTABLISHMENT_FAILURE,
+        .host = aws_byte_cursor_from_string(address->host),
+        .address = aws_byte_cursor_from_string(address->address),
+    };
+
+    ASSERT_SUCCESS(aws_host_resolver_apply_host_resolution_penalty(resolver, &penalty));
+
+    return AWS_OP_SUCCESS;
+}
+
+static int s_aws_mark_address_unhealthy_via_major_penalty(
+    struct aws_host_resolver *resolver,
+    struct aws_host_address *address) {
+    struct aws_host_resolver_connection_penalty penalty = {
+        .type = AWS_HRHET_MAJOR,
+        .host = aws_byte_cursor_from_string(address->host),
+        .address = aws_byte_cursor_from_string(address->address),
+    };
+
+    ASSERT_SUCCESS(aws_host_resolver_apply_host_resolution_penalty(resolver, &penalty));
+
+    return AWS_OP_SUCCESS;
+}
+
+static int s_do_resolver_connect_failure_recording_test(
+    struct aws_allocator *allocator,
+    aws_mark_address_unhealthy_fn *mark_unhealthy_fn) {
     aws_io_library_init(allocator);
 
     struct aws_event_loop_group_options elg_options = {
@@ -759,6 +797,8 @@ static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *al
         .weight = 0,
     };
 
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_c_str("host_address");
+
     struct aws_array_list address_list_1;
     ASSERT_SUCCESS(aws_array_list_init_dynamic(&address_list_1, allocator, 2, sizeof(struct aws_host_address)));
     ASSERT_SUCCESS(aws_array_list_push_back(&address_list_1, &host_address_1_ipv6));
@@ -806,8 +846,46 @@ static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *al
     aws_host_address_clean_up(&callback_data.aaaa_address);
     aws_host_address_clean_up(&callback_data.a_address);
 
-    ASSERT_SUCCESS(aws_host_resolver_record_connection_failure(resolver, &host_address_1_ipv6));
-    ASSERT_SUCCESS(aws_host_resolver_record_connection_failure(resolver, &host_address_1_ipv4));
+    enum aws_host_address_health_category_type health_status = AWS_HAHCT_UNKNOWN;
+
+    // first address should be healthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    // second address should be healthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(mark_unhealthy_fn(resolver, &host_address_1_ipv6));
+    ASSERT_SUCCESS(mark_unhealthy_fn(resolver, &host_address_1_ipv4));
+
+    // first address should now be unhealthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    // second address should still be healthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
 
     /* following the LRU policy, address 1 should be what gets returned here, however we marked it as failed, so it
      * should be skipped and address 2 should be returned. */
@@ -825,8 +903,44 @@ static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *al
     aws_host_address_clean_up(&callback_data.aaaa_address);
     aws_host_address_clean_up(&callback_data.a_address);
 
-    ASSERT_SUCCESS(aws_host_resolver_record_connection_failure(resolver, &host_address_2_ipv6));
-    ASSERT_SUCCESS(aws_host_resolver_record_connection_failure(resolver, &host_address_2_ipv4));
+    // first address should still be unhealthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    // second address should still be healthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(mark_unhealthy_fn(resolver, &host_address_2_ipv6));
+    ASSERT_SUCCESS(mark_unhealthy_fn(resolver, &host_address_2_ipv4));
+
+    // first address should still be unhealthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    // second address should now be unhealthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
 
     callback_data.invoked = false;
     aws_mutex_unlock(&mutex);
@@ -843,6 +957,24 @@ static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *al
     ASSERT_INT_EQUALS(0, aws_string_compare(addr1_ipv4, callback_data.a_address.address));
     aws_host_address_clean_up(&callback_data.aaaa_address);
     aws_host_address_clean_up(&callback_data.a_address);
+
+    // first address should have gotten promoted to healthy out of desperation
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr1_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_HEALTHY, health_status);
+
+    // second address should still be unhealthy
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv6), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
+
+    ASSERT_SUCCESS(aws_host_resolver_check_address_health(
+        resolver, host_cursor, aws_byte_cursor_from_string(addr2_ipv4), &health_status));
+    ASSERT_INT_EQUALS(AWS_HAHCT_UNHEALTHY, health_status);
 
     /* let it re-resolve, and we should still have the other connections marked as connection failures. */
     aws_thread_current_sleep(FORCE_RESOLVE_SLEEP_TIME);
@@ -872,10 +1004,43 @@ static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *al
 
     mock_dns_resolver_clean_up(&mock_resolver);
 
-    return 0;
+    return AWS_OP_SUCCESS;
+}
+
+static int s_test_resolver_connect_failure_recording_fn(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    ASSERT_SUCCESS(
+        s_do_resolver_connect_failure_recording_test(allocator, s_aws_mark_address_unhealthy_connect_failure));
+
+    return AWS_OP_SUCCESS;
 }
 
 AWS_TEST_CASE(test_resolver_connect_failure_recording, s_test_resolver_connect_failure_recording_fn)
+
+static int s_test_resolver_connect_establishment_failure_penalty_fn(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    ASSERT_SUCCESS(s_do_resolver_connect_failure_recording_test(
+        allocator, s_aws_mark_address_unhealthy_via_establishment_failure_penalty));
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    test_resolver_connect_establishment_failure_penalty,
+    s_test_resolver_connect_establishment_failure_penalty_fn)
+
+static int s_test_resolver_major_address_penalty_fn(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    ASSERT_SUCCESS(
+        s_do_resolver_connect_failure_recording_test(allocator, s_aws_mark_address_unhealthy_via_major_penalty));
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(test_resolver_major_address_penalty, s_test_resolver_major_address_penalty_fn)
 
 static int s_test_resolver_ttl_refreshes_on_resolve_fn(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;

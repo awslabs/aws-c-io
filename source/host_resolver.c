@@ -107,6 +107,33 @@ int aws_host_resolver_record_connection_failure(
     return resolver->vtable->record_connection_failure(resolver, address);
 }
 
+int aws_host_resolver_apply_host_resolution_penalty(
+    struct aws_host_resolver *resolver,
+    const struct aws_host_resolver_connection_penalty *penalty) {
+    if (!resolver || !resolver->vtable || !resolver->vtable->apply_host_resolution_penalty) {
+        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    }
+
+    return resolver->vtable->apply_host_resolution_penalty(resolver, penalty);
+}
+
+int aws_host_resolver_check_address_health(
+    struct aws_host_resolver *resolver,
+    struct aws_byte_cursor host,
+    struct aws_byte_cursor address,
+    enum aws_host_address_health_category_type *category) {
+    if (!resolver || !category) {
+        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    }
+
+    *category = AWS_HAHCT_UNKNOWN;
+    if (resolver->vtable->check_address_health) {
+        *category = resolver->vtable->check_address_health(resolver, host, address);
+    }
+
+    return AWS_OP_SUCCESS;
+}
+
 /*
  * Used by both the resolver for its lifetime state as well as individual host entries for theirs.
  */
@@ -125,7 +152,7 @@ struct default_host_resolver {
      */
     struct aws_mutex resolver_lock;
 
-    /* host_name (aws_string*) -> host_entry* */
+    /* host_name (aws_byte_cursor *) -> host_entry* */
     struct aws_hash_table host_entry_table;
 
     enum default_resolver_state state;
@@ -150,24 +177,32 @@ struct host_entry {
     struct aws_host_resolver *resolver;
     struct aws_thread resolver_thread;
     const struct aws_string *host_name;
+    struct aws_byte_cursor host_name_cursor;
     int64_t resolve_frequency_ns;
     struct aws_host_resolution_config resolution_config;
 
     /* synchronized data and its lock */
     struct aws_mutex entry_lock;
     struct aws_condition_variable entry_signal;
-    struct aws_cache *aaaa_records;
-    struct aws_cache *a_records;
-    struct aws_cache *failed_connection_aaaa_records;
-    struct aws_cache *failed_connection_a_records;
+
+    struct aws_hash_table address_entries; /* byte_cursor -> aws_host_address_cache_entry */
+    struct aws_linked_list healthy_aaaa_addresses;
+    struct aws_linked_list healthy_a_addresses;
+    struct aws_linked_list unhealthy_aaaa_addresses;
+    struct aws_linked_list unhealthy_a_addresses;
+
     struct aws_linked_list pending_resolution_callbacks;
     uint32_t resolves_since_last_request;
     uint64_t last_resolve_request_timestamp_ns;
     enum default_resolver_state state;
-    struct aws_array_list new_addresses;
-    struct aws_array_list expired_addresses;
     aws_simple_completion_callback *on_host_purge_complete;
     void *on_host_purge_complete_user_data;
+};
+
+enum host_address_health_state {
+    AWS_HAHS_HEALTHY,
+    AWS_HAHS_UNHEALTHY,
+    AWS_HAHS_FATALLY_UNHEALTHY,
 };
 
 /*
@@ -177,20 +212,64 @@ struct host_entry {
  * on the public API.
  */
 struct aws_host_address_cache_entry {
+    struct aws_allocator *allocator;
+
     struct aws_host_address address;
     struct host_entry *entry;
+
+    /* This is the key for the caches that track the address */
+    struct aws_byte_cursor address_cursor;
+
+    /*
+     * (not the same as use_count in the host_address, which shouldn't have been put there fwiw)
+     *
+     * increased by 1 when a socket handler begins to establish an initial connection to an endpoint
+     * decreased by 1 when a socket handler is torn down
+     *
+     * used to determine if passive resolution should be undertaken on the host entry based on the ratio
+     *   (# of active connections across all healthy addresses for a name) / (# of healthy addresses for a name)
+     */
+    size_t active_connection_count;
+
+    enum host_address_health_state state;
+
+    struct aws_linked_list_node node;
 };
 
-int aws_host_address_cache_entry_copy(
-    const struct aws_host_address_cache_entry *from,
-    struct aws_host_address_cache_entry *to) {
-    if (aws_host_address_copy(&from->address, &to->address)) {
-        return AWS_OP_ERR;
+static struct aws_host_address_cache_entry *s_aws_host_address_cache_entry_new(
+    struct aws_allocator *allocator,
+    struct host_entry *host_entry,
+    struct aws_host_address *address_to_move) {
+
+    struct aws_host_address_cache_entry *entry =
+        aws_mem_calloc(allocator, 1, sizeof(struct aws_host_address_cache_entry));
+    entry->allocator = allocator;
+    entry->entry = host_entry;
+
+    aws_host_address_move(address_to_move, &entry->address);
+
+    entry->address_cursor = aws_byte_cursor_from_string(entry->address.address);
+    entry->state = AWS_HAHS_HEALTHY;
+
+    return entry;
+}
+
+static void s_aws_host_address_cache_entry_destroy(struct aws_host_address_cache_entry *entry) {
+    if (entry == NULL) {
+        return;
     }
 
-    to->entry = from->entry;
+    if (aws_linked_list_node_is_in_list(&entry->node)) {
+        aws_linked_list_remove(&entry->node);
+    }
 
-    return AWS_OP_SUCCESS;
+    aws_host_address_clean_up(&entry->address);
+
+    aws_mem_release(entry->allocator, entry);
+}
+
+static void s_ash_host_address_cache_entry_hash_value_destroy(void *value) {
+    s_aws_host_address_cache_entry_destroy(value);
 }
 
 static void s_shutdown_host_entry(struct host_entry *entry) {
@@ -398,17 +477,8 @@ static void s_clean_up_host_entry(struct host_entry *entry) {
         aws_mem_release(entry->allocator, pending_callback);
     }
 
-    aws_cache_destroy(entry->aaaa_records);
-    aws_cache_destroy(entry->a_records);
-    aws_cache_destroy(entry->failed_connection_a_records);
-    aws_cache_destroy(entry->failed_connection_aaaa_records);
+    aws_hash_table_clean_up(&entry->address_entries);
     aws_string_destroy((void *)entry->host_name);
-
-    s_clear_address_list(&entry->new_addresses);
-    aws_array_list_clean_up(&entry->new_addresses);
-
-    s_clear_address_list(&entry->expired_addresses);
-    aws_array_list_clean_up(&entry->expired_addresses);
 
     aws_mem_release(entry->allocator, entry);
 }
@@ -476,86 +546,127 @@ static uint64_t s_get_system_time_for_default_resolver(struct aws_host_resolver 
     return timestamp;
 }
 
-/* this only ever gets called after resolution has already run. We expect that the entry's lock
-   has been acquired for writing before this function is called and released afterwards. */
-static inline void process_records(
+static struct aws_linked_list *s_aws_host_entry_get_vending_list_for(
     struct host_entry *host_entry,
-    struct aws_cache *records,
-    struct aws_cache *failed_records) {
+    struct aws_host_address_cache_entry *new_entry) {
+    switch (new_entry->state) {
+        case AWS_HAHS_HEALTHY:
+            if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
+                return &host_entry->healthy_aaaa_addresses;
+            } else {
+                return &host_entry->healthy_a_addresses;
+            }
+        case AWS_HAHS_UNHEALTHY:
+            if (new_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA) {
+                return &host_entry->unhealthy_aaaa_addresses;
+            } else {
+                return &host_entry->unhealthy_a_addresses;
+            }
+        default:
+            break;
+    }
 
-    struct aws_host_resolver *resolver = host_entry->resolver;
-    uint64_t timestamp = s_get_system_time_for_default_resolver(resolver);
+    return NULL;
+}
 
-    size_t record_count = aws_cache_get_element_count(records);
-    size_t expired_records = 0;
+static void s_aws_host_entry_seat_address_cache_entry_back(
+    struct host_entry *host_entry,
+    struct aws_host_address_cache_entry *new_entry) {
+    if (aws_linked_list_node_is_in_list(&new_entry->node)) {
+        aws_linked_list_remove(&new_entry->node);
+    }
 
-    /* since this only ever gets called after resolution has already run, we're in a dns outage
-     * if everything is expired. Leave an element so we can keep trying. */
-    for (size_t index = 0; index < record_count && expired_records < record_count - 1; ++index) {
-        struct aws_host_address_cache_entry *lru_element_entry = aws_lru_cache_use_lru_element(records);
+    struct aws_linked_list *dest_list = s_aws_host_entry_get_vending_list_for(host_entry, new_entry);
+    if (dest_list != NULL) {
+        aws_linked_list_push_back(dest_list, &new_entry->node);
+    }
+}
 
-        if (lru_element_entry->address.expiry < timestamp) {
-            AWS_LOGF_DEBUG(
-                AWS_LS_IO_DNS,
-                "static: purging expired record %s for %s",
-                lru_element_entry->address.address->bytes,
-                lru_element_entry->address.host->bytes);
-            expired_records++;
+static void s_update_address_health(struct aws_host_address_cache_entry *entry, enum host_address_health_state status) {
+    if (status == AWS_HAHS_UNHEALTHY) {
+        ++entry->address.connection_failure_count;
+    }
 
-            aws_cache_remove(records, lru_element_entry->address.address);
+    if (entry->state == status || entry->state == AWS_HAHS_FATALLY_UNHEALTHY) {
+        return;
+    }
+
+    entry->state = status;
+
+    s_aws_host_entry_seat_address_cache_entry_back(entry->entry, entry);
+}
+
+static void s_host_entry_try_promote_address(uint64_t now, struct aws_linked_list *unhealthy_addresses) {
+    struct aws_host_address_cache_entry *promote_entry = NULL;
+    for (struct aws_linked_list_node *iter = aws_linked_list_begin(unhealthy_addresses);
+         iter != aws_linked_list_end(unhealthy_addresses);
+         iter = aws_linked_list_next(iter)) {
+        struct aws_host_address_cache_entry *entry = AWS_CONTAINER_OF(iter, struct aws_host_address_cache_entry, node);
+        if (entry->address.expiry > now) {
+            promote_entry = entry;
+            break;
         }
     }
 
-    record_count = aws_cache_get_element_count(records);
-    AWS_LOGF_TRACE(AWS_LS_IO_DNS, "static: remaining record count for host %d", (int)record_count);
+    if (promote_entry != NULL) {
+        s_update_address_health(promote_entry, AWS_HAHS_HEALTHY);
+    }
+}
 
-    /* if we don't have any known good addresses, take the least recently used, but not expired address with a history
-     * of spotty behavior and upgrade it for reuse. */
-    bool should_promote = (record_count == 0);
-    size_t failed_count = aws_cache_get_element_count(failed_records);
-    for (size_t index = 0; index < failed_count; ++index) {
-        struct aws_host_address_cache_entry *lru_element_entry = aws_lru_cache_use_lru_element(failed_records);
+static void s_process_expiration_and_promotion(struct host_entry *host_entry) {
+    struct aws_linked_list expirations;
+    aws_linked_list_init(&expirations);
 
-        /* remove expired entries */
-        if (timestamp >= lru_element_entry->address.expiry) {
-            AWS_LOGF_DEBUG(
-                AWS_LS_IO_DNS,
-                "static: purging expired bad record %s for %s",
-                lru_element_entry->address.address->bytes,
-                lru_element_entry->address.host->bytes);
-            aws_cache_remove(failed_records, lru_element_entry->address.address);
+    uint64_t now = s_get_system_time_for_default_resolver(host_entry->resolver);
 
-        } else if (should_promote) {
+    // find expiration candidates
+    for (struct aws_hash_iter iter = aws_hash_iter_begin(&host_entry->address_entries); !aws_hash_iter_done(&iter);
+         aws_hash_iter_next(&iter)) {
+        struct aws_host_address_cache_entry *entry = iter.element.value;
 
-            struct aws_host_address_cache_entry *to_add =
-                aws_mem_calloc(host_entry->allocator, 1, sizeof(struct aws_host_address_cache_entry));
-            if (to_add == NULL) {
-                continue;
-            }
-
-            if (aws_host_address_cache_entry_copy(lru_element_entry, to_add) ||
-                aws_cache_put(records, to_add->address.address, to_add)) {
-                aws_host_address_clean_up(&to_add->address);
-                aws_mem_release(host_entry->allocator, to_add);
-                continue;
-            }
-
-            /*
-             * Promoting an address from failed to good should trigger the new address callback
-             */
-            s_copy_address_into_array_list(&lru_element_entry->address, &host_entry->new_addresses);
-
-            AWS_LOGF_INFO(
-                AWS_LS_IO_DNS,
-                "static: promoting spotty record %s for %s back to good list",
-                lru_element_entry->address.address->bytes,
-                lru_element_entry->address.host->bytes);
-
-            aws_cache_remove(failed_records, lru_element_entry->address.address);
-
-            /* we only want to promote one per process run.*/
-            should_promote = false;
+        if (entry->address.expiry > now) {
+            continue;
         }
+
+        aws_linked_list_remove(&entry->node);
+
+        struct aws_linked_list *dest_list = s_aws_host_entry_get_vending_list_for(host_entry, entry);
+        if (aws_linked_list_empty(dest_list) && entry->state == AWS_HAHS_HEALTHY) {
+            // that was the last healthy one, put it back
+            aws_linked_list_push_back(dest_list, &entry->node);
+        } else {
+            // safe to remove
+            aws_linked_list_push_back(&expirations, &entry->node);
+        }
+    }
+
+    // remove expired addresses
+    while (!aws_linked_list_empty(&expirations)) {
+        struct aws_linked_list_node *front = aws_linked_list_pop_front(&expirations);
+        struct aws_host_address_cache_entry *entry = AWS_CONTAINER_OF(front, struct aws_host_address_cache_entry, node);
+
+        AWS_LOGF_DEBUG(
+            AWS_LS_IO_DNS,
+            "static: purging expired record %s for %s",
+            entry->address.address->bytes,
+            entry->address.host->bytes);
+
+        aws_hash_table_remove(&host_entry->address_entries, &entry->address_cursor, NULL, NULL);
+    }
+
+    AWS_LOGF_TRACE(
+        AWS_LS_IO_DNS,
+        "static: remaining record count for host %s: %d",
+        host_entry->host_name->bytes,
+        (int)aws_hash_table_get_entry_count(&host_entry->address_entries));
+
+    // promote an unhealthy address if we're out of healthy
+    if (aws_linked_list_empty(&host_entry->healthy_aaaa_addresses)) {
+        s_host_entry_try_promote_address(now, &host_entry->unhealthy_aaaa_addresses);
+    }
+
+    if (aws_linked_list_empty(&host_entry->healthy_a_addresses)) {
+        s_host_entry_try_promote_address(now, &host_entry->unhealthy_a_addresses);
     }
 }
 
@@ -575,7 +686,8 @@ static int s_resolver_purge_host_cache(
     aws_mutex_lock(&default_host_resolver->resolver_lock);
 
     struct aws_hash_element *element = NULL;
-    aws_hash_table_find(&default_host_resolver->host_entry_table, options->host, &element);
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(options->host);
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &host_cursor, &element);
 
     /* Success if entry doesn't exist in cache. */
     if (element == NULL) {
@@ -622,8 +734,9 @@ static int resolver_record_connection_failure(
 
     aws_mutex_lock(&default_host_resolver->resolver_lock);
 
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(address->host);
     struct aws_hash_element *element = NULL;
-    if (aws_hash_table_find(&default_host_resolver->host_entry_table, address->host, &element)) {
+    if (aws_hash_table_find(&default_host_resolver->host_entry_table, &host_cursor, &element)) {
         aws_mutex_unlock(&default_host_resolver->resolver_lock);
         return AWS_OP_ERR;
     }
@@ -635,63 +748,25 @@ static int resolver_record_connection_failure(
     }
 
     if (host_entry) {
-        struct aws_host_address_cache_entry *cached_address_entry = NULL;
-
         aws_mutex_lock(&host_entry->entry_lock);
         aws_mutex_unlock(&default_host_resolver->resolver_lock);
-        struct aws_cache *address_table =
-            address->record_type == AWS_ADDRESS_RECORD_TYPE_AAAA ? host_entry->aaaa_records : host_entry->a_records;
 
-        struct aws_cache *failed_table = address->record_type == AWS_ADDRESS_RECORD_TYPE_AAAA
-                                             ? host_entry->failed_connection_aaaa_records
-                                             : host_entry->failed_connection_a_records;
-
-        aws_cache_find(address_table, address->address, (void **)&cached_address_entry);
-
-        struct aws_host_address_cache_entry *address_entry_copy = NULL;
-        if (cached_address_entry) {
-            address_entry_copy = aws_mem_calloc(resolver->allocator, 1, sizeof(struct aws_host_address_cache_entry));
-
-            if (!address_entry_copy || aws_host_address_cache_entry_copy(cached_address_entry, address_entry_copy)) {
-                goto error_host_entry_cleanup;
-            }
-
-            /*
-             * This will trigger an expiration callback since the good caches add the removed address to the
-             * host_entry's expired list, via the cache's on_delete callback
-             */
-            if (aws_cache_remove(address_table, cached_address_entry->address.address)) {
-                goto error_host_entry_cleanup;
-            }
-
-            address_entry_copy->address.connection_failure_count += 1;
-
-            if (aws_cache_put(failed_table, address_entry_copy->address.address, address_entry_copy)) {
-                goto error_host_entry_cleanup;
-            }
-        } else {
-            if (aws_cache_find(failed_table, address->address, (void **)&cached_address_entry)) {
-                goto error_host_entry_cleanup;
-            }
-
-            if (cached_address_entry) {
-                cached_address_entry->address.connection_failure_count += 1;
+        struct aws_byte_cursor address_cursor = aws_byte_cursor_from_string(address->address);
+        struct aws_hash_element *entry_element = NULL;
+        if (aws_hash_table_find(&host_entry->address_entries, &address_cursor, &entry_element) == AWS_OP_SUCCESS &&
+            entry_element != NULL) {
+            struct aws_host_address_cache_entry *cached_address_entry = entry_element->value;
+            if (cached_address_entry != NULL) {
+                s_update_address_health(cached_address_entry, AWS_HAHS_UNHEALTHY);
+                ;
             }
         }
+
         aws_mutex_unlock(&host_entry->entry_lock);
         return AWS_OP_SUCCESS;
-
-    error_host_entry_cleanup:
-        if (address_entry_copy) {
-            aws_host_address_clean_up(&address_entry_copy->address);
-            aws_mem_release(resolver->allocator, address_entry_copy);
-        }
-        aws_mutex_unlock(&host_entry->entry_lock);
-        return AWS_OP_ERR;
     }
 
     aws_mutex_unlock(&default_host_resolver->resolver_lock);
-
     return AWS_OP_SUCCESS;
 }
 
@@ -699,77 +774,26 @@ static int resolver_record_connection_failure(
  * A bunch of convenience functions for the host resolver background thread function
  */
 
-struct aws_host_address_cache_entry_lookup {
-    struct aws_host_address_cache_entry *entry; /* if lookup succeeds, this is non-NULL */
-    bool is_fallback;
-};
-
-static struct aws_host_address_cache_entry_lookup s_find_cached_address_entry_aux(
-    struct aws_cache *primary_records,
-    struct aws_cache *fallback_records,
-    const struct aws_string *address) {
-
-    struct aws_host_address_cache_entry *found = NULL;
-    bool is_fallback = false;
-    aws_cache_find(primary_records, address, (void **)&found);
-    if (found == NULL) {
-        aws_cache_find(fallback_records, address, (void **)&found);
-        if (found != NULL) {
-            is_fallback = true;
+static struct aws_host_address_cache_entry *s_get_lru_address(
+    struct aws_linked_list *healthy_addresses,
+    struct aws_linked_list *unhealthy_addresses) {
+    if (!aws_linked_list_empty(healthy_addresses)) {
+        struct aws_linked_list_node *node = aws_linked_list_pop_front(healthy_addresses);
+        if (node != NULL) {
+            aws_linked_list_push_back(healthy_addresses, node);
+            return AWS_CONTAINER_OF(node, struct aws_host_address_cache_entry, node);
         }
     }
 
-    return (struct aws_host_address_cache_entry_lookup){.entry = found, .is_fallback = is_fallback};
-}
-
-/*
- * Looks in both the good and failed connection record sets for a given host record
- */
-static struct aws_host_address_cache_entry_lookup s_find_cached_address_entry(
-    struct host_entry *entry,
-    const struct aws_string *address,
-    enum aws_address_record_type record_type) {
-
-    switch (record_type) {
-        case AWS_ADDRESS_RECORD_TYPE_AAAA:
-            return s_find_cached_address_entry_aux(entry->aaaa_records, entry->failed_connection_aaaa_records, address);
-
-        case AWS_ADDRESS_RECORD_TYPE_A:
-            return s_find_cached_address_entry_aux(entry->a_records, entry->failed_connection_a_records, address);
-
-        default:
-            return (struct aws_host_address_cache_entry_lookup){.entry = NULL};
-    }
-}
-
-static struct aws_host_address_cache_entry *s_get_lru_address_entry_aux(
-    struct aws_cache *primary_records,
-    struct aws_cache *fallback_records) {
-
-    struct aws_host_address_cache_entry *address_entry = aws_lru_cache_use_lru_element(primary_records);
-    if (address_entry == NULL) {
-        aws_lru_cache_use_lru_element(fallback_records);
+    if (unhealthy_addresses != NULL && !aws_linked_list_empty(unhealthy_addresses)) {
+        struct aws_linked_list_node *node = aws_linked_list_pop_front(unhealthy_addresses);
+        if (node != NULL) {
+            aws_linked_list_push_back(unhealthy_addresses, node);
+            return AWS_CONTAINER_OF(node, struct aws_host_address_cache_entry, node);
+        }
     }
 
-    return address_entry;
-}
-
-/*
- * Looks in both the good and failed connection record sets for the LRU host record
- */
-static struct aws_host_address_cache_entry *s_get_lru_address(
-    struct host_entry *entry,
-    enum aws_address_record_type record_type) {
-    switch (record_type) {
-        case AWS_ADDRESS_RECORD_TYPE_AAAA:
-            return s_get_lru_address_entry_aux(entry->aaaa_records, entry->failed_connection_aaaa_records);
-
-        case AWS_ADDRESS_RECORD_TYPE_A:
-            return s_get_lru_address_entry_aux(entry->a_records, entry->failed_connection_a_records);
-
-        default:
-            return NULL;
-    }
+    return NULL;
 }
 
 static void s_update_address_cache(
@@ -784,76 +808,51 @@ static void s_update_address_cache(
         struct aws_host_address *fresh_resolved_address = NULL;
         aws_array_list_get_at_ptr(address_list, (void **)&fresh_resolved_address, i);
 
-        struct aws_host_address_cache_entry_lookup cache_lookup = s_find_cached_address_entry(
-            host_entry, fresh_resolved_address->address, fresh_resolved_address->record_type);
+        struct aws_byte_cursor address_cursor = aws_byte_cursor_from_string(fresh_resolved_address->address);
 
-        if (cache_lookup.entry) {
-            struct aws_host_address_cache_entry *address_to_cache_entry = cache_lookup.entry;
-            if (cache_lookup.is_fallback) {
-                AWS_LOGF_TRACE(
-                    AWS_LS_IO_DNS,
-                    "static: NOT updating expiry for %s for host %s because it's in bad list."
-                    " Keeping old expiry of %" PRIu64,
-                    aws_string_c_str(address_to_cache_entry->address.address),
-                    aws_string_c_str(host_entry->host_name),
-                    address_to_cache_entry->address.expiry);
-            } else {
-                address_to_cache_entry->address.expiry = new_expiration;
-                AWS_LOGF_TRACE(
-                    AWS_LS_IO_DNS,
-                    "static: updating expiry for %s for host %s to %" PRIu64,
-                    aws_string_c_str(address_to_cache_entry->address.address),
-                    aws_string_c_str(host_entry->host_name),
-                    new_expiration);
-            }
-        } else {
-            struct aws_host_address_cache_entry *address_to_cache_entry =
-                aws_mem_calloc(host_entry->allocator, 1, sizeof(struct aws_host_address_cache_entry));
+        struct aws_hash_element *existing_element = NULL;
+        if (aws_hash_table_find(&host_entry->address_entries, &address_cursor, &existing_element) ||
+            existing_element == NULL) {
 
-            aws_host_address_move(fresh_resolved_address, &address_to_cache_entry->address);
-            address_to_cache_entry->address.expiry = new_expiration;
-            address_to_cache_entry->entry = host_entry;
+            struct aws_host_address_cache_entry *new_entry =
+                s_aws_host_address_cache_entry_new(host_entry->allocator, host_entry, fresh_resolved_address);
+            new_entry->address.expiry = new_expiration;
 
-            struct aws_cache *address_table =
-                address_to_cache_entry->address.record_type == AWS_ADDRESS_RECORD_TYPE_AAAA ? host_entry->aaaa_records
-                                                                                            : host_entry->a_records;
-
-            if (aws_cache_put(address_table, address_to_cache_entry->address.address, address_to_cache_entry)) {
+            if (aws_hash_table_put(&host_entry->address_entries, &new_entry->address_cursor, new_entry, NULL)) {
                 AWS_LOGF_ERROR(
                     AWS_LS_IO_DNS,
                     "static: could not add new address to host entry cache for host '%s' in "
                     "s_update_address_cache.",
                     host_entry->host_name->bytes);
+                s_aws_host_address_cache_entry_destroy(new_entry);
+            } else {
+                // put it in the right vending list
+                s_aws_host_entry_seat_address_cache_entry_back(host_entry, new_entry);
 
-                continue;
-            }
-
-            AWS_LOGF_DEBUG(
-                AWS_LS_IO_DNS,
-                "static: new address resolved %s for host %s caching",
-                address_to_cache_entry->address.address->bytes,
-                host_entry->host_name->bytes);
-
-            struct aws_host_address new_address_copy;
-
-            if (aws_host_address_copy(&address_to_cache_entry->address, &new_address_copy)) {
-                AWS_LOGF_ERROR(
+                AWS_LOGF_DEBUG(
                     AWS_LS_IO_DNS,
-                    "static: could not copy address for new-address list for host '%s' in s_update_address_cache.",
+                    "static: new address resolved %s for host %s caching",
+                    new_entry->address.address->bytes,
                     host_entry->host_name->bytes);
-
-                continue;
             }
-
-            if (aws_array_list_push_back(&host_entry->new_addresses, &new_address_copy)) {
-                aws_host_address_clean_up(&new_address_copy);
-
-                AWS_LOGF_ERROR(
+        } else {
+            struct aws_host_address_cache_entry *existing_entry = existing_element->value;
+            if (existing_entry->state == AWS_HAHS_UNHEALTHY) {
+                AWS_LOGF_TRACE(
                     AWS_LS_IO_DNS,
-                    "static: could not push address to new-address list for host '%s' in s_update_address_cache.",
-                    host_entry->host_name->bytes);
-
-                continue;
+                    "static: NOT updating expiry for %s for host %s because it's in bad list."
+                    " Keeping old expiry of %" PRIu64,
+                    aws_string_c_str(existing_entry->address.address),
+                    aws_string_c_str(host_entry->host_name),
+                    existing_entry->address.expiry);
+            } else {
+                existing_entry->address.expiry = new_expiration;
+                AWS_LOGF_TRACE(
+                    AWS_LS_IO_DNS,
+                    "static: updating expiry for %s for host %s to %" PRIu64,
+                    aws_string_c_str(existing_entry->address.address),
+                    aws_string_c_str(host_entry->host_name),
+                    new_expiration);
             }
         }
     }
@@ -917,20 +916,8 @@ static void aws_host_resolver_thread(void *arg) {
 
     struct aws_array_list address_list;
     AWS_ZERO_STRUCT(address_list);
-    struct aws_array_list new_address_list;
-    AWS_ZERO_STRUCT(new_address_list);
-    struct aws_array_list expired_address_list;
-    AWS_ZERO_STRUCT(expired_address_list);
 
     if (aws_array_list_init_dynamic(&address_list, host_entry->allocator, 4, sizeof(struct aws_host_address))) {
-        goto done;
-    }
-
-    if (aws_array_list_init_dynamic(&new_address_list, host_entry->allocator, 4, sizeof(struct aws_host_address))) {
-        goto done;
-    }
-
-    if (aws_array_list_init_dynamic(&expired_address_list, host_entry->allocator, 4, sizeof(struct aws_host_address))) {
         goto done;
     }
 
@@ -977,12 +964,7 @@ static void aws_host_resolver_thread(void *arg) {
             s_update_address_cache(host_entry, &address_list, new_expiry);
         }
 
-        /*
-         * process and clean_up records in the entry. occasionally, failed connect records will be upgraded
-         * for retry.
-         */
-        process_records(host_entry, host_entry->aaaa_records, host_entry->failed_connection_aaaa_records);
-        process_records(host_entry, host_entry->a_records, host_entry->failed_connection_a_records);
+        s_process_expiration_and_promotion(host_entry);
 
         aws_linked_list_swap_contents(&pending_resolve_copy, &host_entry->pending_resolution_callbacks);
 
@@ -1009,11 +991,11 @@ static void aws_host_resolver_thread(void *arg) {
 
             aws_mutex_lock(&host_entry->entry_lock);
             s_copy_address_into_callback_set(
-                s_get_lru_address(host_entry, AWS_ADDRESS_RECORD_TYPE_AAAA),
+                s_get_lru_address(&host_entry->healthy_aaaa_addresses, &host_entry->unhealthy_aaaa_addresses),
                 &callback_address_list,
                 host_entry->host_name);
             s_copy_address_into_callback_set(
-                s_get_lru_address(host_entry, AWS_ADDRESS_RECORD_TYPE_A),
+                s_get_lru_address(&host_entry->healthy_a_addresses, &host_entry->unhealthy_a_addresses),
                 &callback_address_list,
                 host_entry->host_name);
             aws_mutex_unlock(&host_entry->entry_lock);
@@ -1124,17 +1106,12 @@ static void aws_host_resolver_thread(void *arg) {
 
         keep_going = host_entry->state == DRS_ACTIVE;
         if (!keep_going) {
-            aws_hash_table_remove(&resolver->host_entry_table, host_entry->host_name, NULL, NULL);
+            struct aws_byte_cursor host_name_cursor = aws_byte_cursor_from_string(host_entry->host_name);
+            aws_hash_table_remove(&resolver->host_entry_table, &host_name_cursor, NULL, NULL);
         }
-
-        aws_array_list_swap_contents(&host_entry->new_addresses, &new_address_list);
-        aws_array_list_swap_contents(&host_entry->expired_addresses, &expired_address_list);
 
         aws_mutex_unlock(&host_entry->entry_lock);
         aws_mutex_unlock(&resolver->resolver_lock);
-
-        s_clear_address_list(&new_address_list);
-        s_clear_address_list(&expired_address_list);
     }
 
     AWS_LOGF_DEBUG(
@@ -1146,12 +1123,8 @@ static void aws_host_resolver_thread(void *arg) {
 done:
 
     AWS_FATAL_ASSERT(aws_array_list_length(&address_list) == 0);
-    AWS_FATAL_ASSERT(aws_array_list_length(&new_address_list) == 0);
-    AWS_FATAL_ASSERT(aws_array_list_length(&expired_address_list) == 0);
 
     aws_array_list_clean_up(&address_list);
-    aws_array_list_clean_up(&new_address_list);
-    aws_array_list_clean_up(&expired_address_list);
 
     /* trigger the purge complete callback */
     if (host_entry->on_host_purge_complete != NULL) {
@@ -1161,40 +1134,10 @@ done:
     aws_thread_current_at_exit(s_on_host_entry_shutdown_completion, host_entry);
 }
 
-static void on_cache_entry_removed_helper(struct aws_host_address_cache_entry *entry) {
-    AWS_LOGF_DEBUG(
-        AWS_LS_IO_DNS,
-        "static: purging address %s for host %s from "
-        "the cache due to cache eviction or shutdown",
-        entry->address.address->bytes,
-        entry->address.host->bytes);
-
-    struct aws_allocator *allocator = entry->address.allocator;
-    aws_host_address_clean_up(&entry->address);
-    aws_mem_release(allocator, entry);
-}
-
-static void on_good_address_entry_removed(void *value) {
-    struct aws_host_address_cache_entry *entry = value;
-    if (entry == NULL) {
-        return;
-    }
-
-    s_copy_address_into_array_list(&entry->address, &entry->entry->expired_addresses);
-
-    on_cache_entry_removed_helper(entry);
-}
-
-static void on_failed_address_entry_removed(void *value) {
-    struct aws_host_address_cache_entry *entry = value;
-
-    on_cache_entry_removed_helper(entry);
-}
-
 /*
  * The resolver lock must be held before calling this function
  */
-static inline int create_and_init_host_entry(
+static int s_create_and_init_host_entry(
     struct aws_host_resolver *resolver,
     const struct aws_string *host_name,
     aws_on_host_resolved_result_fn *res,
@@ -1216,65 +1159,22 @@ static inline int create_and_init_host_entry(
 
     bool thread_init = false;
     struct pending_callback *pending_callback = NULL;
-    const struct aws_string *host_string_copy = aws_string_new_from_string(resolver->allocator, host_name);
-    if (AWS_UNLIKELY(!host_string_copy)) {
-        goto setup_host_entry_error;
-    }
 
-    new_host_entry->host_name = host_string_copy;
-    new_host_entry->a_records = aws_cache_new_lru(
+    new_host_entry->host_name = aws_string_new_from_string(resolver->allocator, host_name);
+    new_host_entry->host_name_cursor = aws_byte_cursor_from_string(new_host_entry->host_name);
+
+    aws_hash_table_init(
+        &new_host_entry->address_entries,
         new_host_entry->allocator,
-        aws_hash_string,
-        aws_hash_callback_string_eq,
+        16,
+        aws_hash_byte_cursor_ptr,
+        aws_byte_cursor_eq_cb,
         NULL,
-        on_good_address_entry_removed,
-        config->max_ttl);
-    if (AWS_UNLIKELY(!new_host_entry->a_records)) {
-        goto setup_host_entry_error;
-    }
-
-    new_host_entry->aaaa_records = aws_cache_new_lru(
-        new_host_entry->allocator,
-        aws_hash_string,
-        aws_hash_callback_string_eq,
-        NULL,
-        on_good_address_entry_removed,
-        config->max_ttl);
-    if (AWS_UNLIKELY(!new_host_entry->aaaa_records)) {
-        goto setup_host_entry_error;
-    }
-
-    new_host_entry->failed_connection_a_records = aws_cache_new_lru(
-        new_host_entry->allocator,
-        aws_hash_string,
-        aws_hash_callback_string_eq,
-        NULL,
-        on_failed_address_entry_removed,
-        config->max_ttl);
-    if (AWS_UNLIKELY(!new_host_entry->failed_connection_a_records)) {
-        goto setup_host_entry_error;
-    }
-
-    new_host_entry->failed_connection_aaaa_records = aws_cache_new_lru(
-        new_host_entry->allocator,
-        aws_hash_string,
-        aws_hash_callback_string_eq,
-        NULL,
-        on_failed_address_entry_removed,
-        config->max_ttl);
-    if (AWS_UNLIKELY(!new_host_entry->failed_connection_aaaa_records)) {
-        goto setup_host_entry_error;
-    }
-
-    if (aws_array_list_init_dynamic(
-            &new_host_entry->new_addresses, new_host_entry->allocator, 4, sizeof(struct aws_host_address))) {
-        goto setup_host_entry_error;
-    }
-
-    if (aws_array_list_init_dynamic(
-            &new_host_entry->expired_addresses, new_host_entry->allocator, 4, sizeof(struct aws_host_address))) {
-        goto setup_host_entry_error;
-    }
+        s_ash_host_address_cache_entry_hash_value_destroy);
+    aws_linked_list_init(&new_host_entry->healthy_aaaa_addresses);
+    aws_linked_list_init(&new_host_entry->healthy_a_addresses);
+    aws_linked_list_init(&new_host_entry->unhealthy_aaaa_addresses);
+    aws_linked_list_init(&new_host_entry->unhealthy_a_addresses);
 
     aws_linked_list_init(&new_host_entry->pending_resolution_callbacks);
 
@@ -1296,8 +1196,8 @@ static inline int create_and_init_host_entry(
     aws_thread_init(&new_host_entry->resolver_thread, resolver->allocator);
     thread_init = true;
     struct default_host_resolver *default_host_resolver = resolver->impl;
-    if (AWS_UNLIKELY(
-            aws_hash_table_put(&default_host_resolver->host_entry_table, host_string_copy, new_host_entry, NULL))) {
+    if (AWS_UNLIKELY(aws_hash_table_put(
+            &default_host_resolver->host_entry_table, &new_host_entry->host_name_cursor, new_host_entry, NULL))) {
         goto setup_host_entry_error;
     }
 
@@ -1342,9 +1242,10 @@ static int default_resolve_host(
     struct default_host_resolver *default_host_resolver = resolver->impl;
     aws_mutex_lock(&default_host_resolver->resolver_lock);
 
+    struct aws_byte_cursor host_name_cursor = aws_byte_cursor_from_string(host_name);
     struct aws_hash_element *element = NULL;
     /* we don't care about the error code here, only that the host_entry was found or not. */
-    aws_hash_table_find(&default_host_resolver->host_entry_table, host_name, &element);
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &host_name_cursor, &element);
 
     struct host_entry *host_entry = NULL;
     if (element != NULL) {
@@ -1359,7 +1260,7 @@ static int default_resolve_host(
             (void *)resolver,
             host_name->bytes);
 
-        result = create_and_init_host_entry(resolver, host_name, res, config, timestamp, user_data);
+        result = s_create_and_init_host_entry(resolver, host_name, res, config, timestamp, user_data);
         aws_mutex_unlock(&default_host_resolver->resolver_lock);
 
         return result;
@@ -1376,9 +1277,9 @@ static int default_resolve_host(
     host_entry->last_resolve_request_timestamp_ns = timestamp;
     host_entry->resolves_since_last_request = 0;
 
-    struct aws_host_address_cache_entry *aaaa_entry = aws_lru_cache_use_lru_element(host_entry->aaaa_records);
+    struct aws_host_address_cache_entry *aaaa_entry = s_get_lru_address(&host_entry->healthy_aaaa_addresses, NULL);
     struct aws_host_address *aaaa_record = (aaaa_entry != NULL) ? &aaaa_entry->address : NULL;
-    struct aws_host_address_cache_entry *a_entry = aws_lru_cache_use_lru_element(host_entry->a_records);
+    struct aws_host_address_cache_entry *a_entry = s_get_lru_address(&host_entry->healthy_a_addresses, NULL);
     struct aws_host_address *a_record = (a_entry != NULL) ? &a_entry->address : NULL;
 
     struct aws_host_address address_array[2];
@@ -1453,6 +1354,17 @@ static int default_resolve_host(
     return result;
 }
 
+static size_t s_aws_linked_list_length(const struct aws_linked_list *list) {
+    size_t length = 0;
+
+    for (struct aws_linked_list_node *iter = aws_linked_list_begin(list); iter != aws_linked_list_end(list);
+         iter = aws_linked_list_next(iter)) {
+        ++length;
+    }
+
+    return length;
+}
+
 static size_t default_get_host_address_count(
     struct aws_host_resolver *host_resolver,
     const struct aws_string *host_name,
@@ -1462,19 +1374,20 @@ static size_t default_get_host_address_count(
 
     aws_mutex_lock(&default_host_resolver->resolver_lock);
 
+    struct aws_byte_cursor host_name_cursor = aws_byte_cursor_from_string(host_name);
     struct aws_hash_element *element = NULL;
-    aws_hash_table_find(&default_host_resolver->host_entry_table, host_name, &element);
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &host_name_cursor, &element);
     if (element != NULL) {
         struct host_entry *host_entry = element->value;
         if (host_entry != NULL) {
             aws_mutex_lock(&host_entry->entry_lock);
 
             if ((flags & AWS_GET_HOST_ADDRESS_COUNT_RECORD_TYPE_A) != 0) {
-                address_count += aws_cache_get_element_count(host_entry->a_records);
+                address_count += s_aws_linked_list_length(&host_entry->healthy_a_addresses);
             }
 
             if ((flags & AWS_GET_HOST_ADDRESS_COUNT_RECORD_TYPE_AAAA) != 0) {
-                address_count += aws_cache_get_element_count(host_entry->aaaa_records);
+                address_count += s_aws_linked_list_length(&host_entry->healthy_aaaa_addresses);
             }
 
             aws_mutex_unlock(&host_entry->entry_lock);
@@ -1486,11 +1399,102 @@ static size_t default_get_host_address_count(
     return address_count;
 }
 
+static int s_default_resolver_apply_host_resolution_penalty(
+    struct aws_host_resolver *resolver,
+    const struct aws_host_resolver_connection_penalty *penalty) {
+    if (resolver == NULL || penalty == NULL) {
+        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    }
+
+    struct default_host_resolver *default_host_resolver = resolver->impl;
+    aws_mutex_lock(&default_host_resolver->resolver_lock);
+
+    struct aws_hash_element *element = NULL;
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &penalty->host, &element);
+    if (element != NULL) {
+        struct host_entry *host_entry = element->value;
+        if (host_entry != NULL) {
+            aws_mutex_lock(&host_entry->entry_lock);
+
+            struct aws_hash_element *address_element = NULL;
+            aws_hash_table_find(&host_entry->address_entries, &penalty->address, &address_element);
+            if (address_element != NULL) {
+                struct aws_host_address_cache_entry *address_entry = address_element->value;
+                if (address_entry != NULL) {
+                    switch (penalty->type) {
+                        case AWS_HRHET_ESTABLISHMENT_FAILURE:
+                        case AWS_HRHET_MAJOR:
+                            s_update_address_health(address_entry, AWS_HAHS_UNHEALTHY);
+                            break;
+
+                        case AWS_HRHET_FATAL:
+                            s_update_address_health(address_entry, AWS_HAHS_FATALLY_UNHEALTHY);
+                            break;
+
+                        default:
+                            break;
+                    }
+                }
+            }
+
+            aws_mutex_unlock(&host_entry->entry_lock);
+        }
+    }
+
+    aws_mutex_unlock(&default_host_resolver->resolver_lock);
+
+    return AWS_OP_SUCCESS;
+}
+
+static enum aws_host_address_health_category_type s_default_resolver_check_address_health(
+    struct aws_host_resolver *resolver,
+    struct aws_byte_cursor host,
+    struct aws_byte_cursor address) {
+
+    enum aws_host_address_health_category_type health_category = AWS_HAHCT_UNKNOWN;
+    if (resolver == NULL) {
+        return health_category;
+    }
+
+    struct default_host_resolver *default_host_resolver = resolver->impl;
+    aws_mutex_lock(&default_host_resolver->resolver_lock);
+
+    struct aws_hash_element *element = NULL;
+    aws_hash_table_find(&default_host_resolver->host_entry_table, &host, &element);
+    if (element != NULL) {
+        struct host_entry *host_entry = element->value;
+        if (host_entry != NULL) {
+            aws_mutex_lock(&host_entry->entry_lock);
+
+            struct aws_hash_element *address_element = NULL;
+            aws_hash_table_find(&host_entry->address_entries, &address, &address_element);
+            if (address_element != NULL) {
+                struct aws_host_address_cache_entry *address_entry = address_element->value;
+                if (address_entry != NULL) {
+                    if (address_entry->state == AWS_HAHS_HEALTHY) {
+                        health_category = AWS_HAHCT_HEALTHY;
+                    } else {
+                        health_category = AWS_HAHCT_UNHEALTHY;
+                    }
+                }
+            }
+
+            aws_mutex_unlock(&host_entry->entry_lock);
+        }
+    }
+
+    aws_mutex_unlock(&default_host_resolver->resolver_lock);
+
+    return health_category;
+}
+
 static struct aws_host_resolver_vtable s_vtable = {
     .purge_cache = s_resolver_purge_cache,
     .purge_cache_with_callback = s_resolver_purge_cache_with_callback,
     .resolve_host = default_resolve_host,
     .record_connection_failure = resolver_record_connection_failure,
+    .apply_host_resolution_penalty = s_default_resolver_apply_host_resolution_penalty,
+    .check_address_health = s_default_resolver_check_address_health,
     .get_host_address_count = default_get_host_address_count,
     .destroy = resolver_destroy,
     .purge_host_cache = s_resolver_purge_host_cache,
@@ -1544,8 +1548,8 @@ struct aws_host_resolver *aws_host_resolver_new_default(
             &default_host_resolver->host_entry_table,
             allocator,
             options->max_entries,
-            aws_hash_string,
-            aws_hash_callback_string_eq,
+            aws_hash_byte_cursor_ptr,
+            aws_byte_cursor_eq_cb,
             NULL,
             NULL)) {
         goto on_error;
