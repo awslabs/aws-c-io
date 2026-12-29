@@ -1,0 +1,5 @@
+{
+  "pr": 877,
+  "type": "feat",
+  "summary": "Adds new address health APIs to the host resolution system."
+}
