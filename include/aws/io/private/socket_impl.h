@@ -9,6 +9,13 @@
 #include <aws/io/io.h>
 #include <aws/io/socket.h>
 
+#ifdef USE_VSOCK
+/* sys/socket.h goes first: older kernel headers need struct sockaddr defined before linux/vm_sockets.h. */
+#    include <sys/socket.h>
+
+#    include <linux/vm_sockets.h>
+#endif
+
 /* These are hacks for working around headers and functions we need for IO work but aren't directly includable or
    linkable. these are purposely not exported. These functions only get called internally. The awkward aws_ prefixes are
    just in case someone includes this header somewhere they were able to get these definitions included. */
