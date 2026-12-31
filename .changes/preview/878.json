@@ -1,0 +1,5 @@
+{
+  "pr": 878,
+  "type": "fix",
+  "summary": "Fix the build with `USE_VSOCK`, which failed because `socket_impl.h` used `struct sockaddr_vm` without including `linux/vm_sockets.h`."
+}
